@@ -32,7 +32,7 @@ from utils.general import labels_to_class_weights, increment_path, labels_to_ima
     strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr
 
-from utils.loss import ComputeLoss, ComputeLossOTA, v8DetectionLoss, ComputeLossYOLOv1
+from utils.loss import ComputeLoss, ComputeLossOTA, v8DetectionLoss, v8SegmentationLoss, v8OBBLoss, ComputeLossYOLOv1, E2EDetectLoss
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
 from utils.torch_utils import ModelEMA, select_device, intersect_dicts, torch_distributed_zero_first, is_parallel
 from utils.wandb_logging.wandb_utils import WandbLogger, check_wandb_resume
@@ -341,6 +341,9 @@ def train(hyp, opt, device, tb_writer=None):
             # Anchors
             for out_layer in model.head_out_layer:
                 if not opt.noautoanchor:
+                    m = model.model[out_layer]  # 取出实际检测层
+                    if not hasattr(m, 'anchor_grid'):  # 无锚点
+                        continue
                     check_anchors(dataset, model=model, thr=hyp['anchor_t'], imgsz=imgsz, out_layer=out_layer)
             model.half().float()  # pre-reduce anchor precision
 
@@ -375,11 +378,16 @@ def train(hyp, opt, device, tb_writer=None):
     for out_layer_index, out_layer in enumerate(model.head_out_layer):
         if model.loss_funtion[out_layer_index] == "TalOTA-anchor-free-loss":
             compute_loss = v8DetectionLoss(model, out_layer=out_layer)
+        elif model.loss_funtion[out_layer_index] == "v8SegmentationLoss":
+            compute_loss = v8SegmentationLoss(model, out_layer=out_layer)  # YOLOv8 segmentation loss
+        elif model.loss_funtion[out_layer_index] == "v8OBBLoss":
+            compute_loss = v8OBBLoss(model, out_layer=out_layer)  # YOLOv8 OBB loss
         elif model.loss_funtion[out_layer_index] == "SimOTA-anchor-loss":
             compute_loss = ComputeLossOTA(model, out_layer=out_layer, imgsz=imgsz)  # init loss class
-
         elif model.loss_funtion[out_layer_index] == "yolov1-loss":
             compute_loss = ComputeLossYOLOv1(model)  # init loss class
+        elif model.loss_funtion[out_layer_index] == "E2E-Detect-Loss":
+            compute_loss = E2EDetectLoss(model, out_layer=out_layer)  # YOLOv10 dual-assignment loss
         else:
             compute_loss = ComputeLoss(model, out_layer=out_layer)  # init loss class
         compute_loss_list.append(compute_loss)

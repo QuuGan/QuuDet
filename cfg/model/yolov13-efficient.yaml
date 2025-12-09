@@ -1,0 +1,13 @@
+# yolov13-efficient
+model:
+  scales: # model compound scaling constants, i.e. 'model=yolov13n.yaml' will call yolov13.yaml with scale 'n'
+  # [depth, width, max_channels]
+    n: [0.50, 0.25, 1024]   # Nano
+    s: [0.50, 0.50, 1024]   # Small
+    l: [1.00, 1.00, 512]    # Large
+    x: [1.00, 1.50, 512]    # Extra Large
+  backbone:
+    name: yolov13-backbone
+  neck:
+    name: yolov13-neck
+  head: yolo-anchor-free-head-efficient

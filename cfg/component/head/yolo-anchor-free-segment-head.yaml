@@ -1,0 +1,6 @@
+# yolo-anchor-free-segment-head
+head:
+  [
+    [[in], 1, SegmentAnchorFree, [nc, 32, 256]]
+  ]
+loss_funtion: v8SegmentationLoss

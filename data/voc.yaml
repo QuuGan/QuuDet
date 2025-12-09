@@ -1,8 +1,21 @@
+# VOC 2007 dataset configuration file
+# This file defines the dataset paths and class information for PASCAL VOC 2007 dataset in YOLO format
 
-# train and val data as 1) directory: path/images/, 2) file: path/images.txt, or 3) list: [path1/images/, path2/images/]
-train: voc/train.txt
-val: voc/val.txt
+# Dataset paths
+# Note: Data paths can be specified as:
+#   1) Directory: path/images/
+#   2) File: path/images.txt (list of image paths)
+#   3) List: [path1/images/, path2/images/]
+# Path to the training set file list (contains paths to training images)
+train: D:\DATA\VOC2007_YOLO\train.txt
+# Path to the validation set file list (contains paths to validation images)
+val: D:\DATA\VOC2007_YOLO\val.txt
+# Path to the test set file list (contains paths to test images)
+test: D:\DATA\VOC2007_YOLO\test.txt
 
+# Class information
+# Number of classes in the dataset
 nc: 20  # number of classes
+# List of class names in order (class index corresponds to list position, starting from 0)
 names: ['aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat', 'chair', 'cow', 'diningtable', 'dog',
         'horse', 'motorbike', 'person', 'pottedplant', 'sheep', 'sofa', 'train', 'tvmonitor']

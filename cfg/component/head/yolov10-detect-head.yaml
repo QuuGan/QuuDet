@@ -1,0 +1,8 @@
+# yolov10-detect-head (YOLOv10 Detection Head with Dual-Assignment Training)
+# V10Detect uses end-to-end training, anchors are still needed for compatibility with Detect base class
+head:
+  [
+    [[in], 1, V10Detect, [nc]]
+  ]
+loss_funtion: E2E-Detect-Loss  # YOLOv10 dual-assignment training loss
+

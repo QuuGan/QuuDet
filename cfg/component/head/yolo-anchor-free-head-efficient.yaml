@@ -1,0 +1,7 @@
+# yolo-anchor-free-head-efficient
+head:
+  [
+    [[in], 1, EfficientDetect, [nc]]
+  ]
+loss_funtion: TalOTA-anchor-free-loss
+

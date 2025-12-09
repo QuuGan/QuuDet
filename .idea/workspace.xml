@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="AutoImportSettings">
+    <option name="autoReloadType" value="SELECTIVE" />
+  </component>
+  <component name="ChangeListManager">
+    <list default="true" id="337ec16c-706a-494b-a0d4-c34a896e746d" name="更改" comment="" />
+    <option name="SHOW_DIALOG" value="false" />
+    <option name="HIGHLIGHT_CONFLICTS" value="true" />
+    <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
+    <option name="LAST_RESOLUTION" value="IGNORE" />
+  </component>
+  <component name="FileTemplateManagerImpl">
+    <option name="RECENT_TEMPLATES">
+      <list>
+        <option value="Python Script" />
+      </list>
+    </option>
+  </component>
+  <component name="ProjectColorInfo">{
+  &quot;associatedIndex&quot;: 1
+}</component>
+  <component name="ProjectId" id="31lmfodnZP7Y258DJxxrB3riKYj" />
+  <component name="ProjectViewState">
+    <option name="hideEmptyMiddlePackages" value="true" />
+    <option name="showLibraryContents" value="true" />
+  </component>
+  <component name="PropertiesComponent"><![CDATA[{
+  "keyToString": {
+    "ModuleVcsDetector.initialDetectionPerformed": "true",
+    "Python 测试.Doctests (yoloms 内).executor": "Run",
+    "Python.WTConv_small.executor": "Run",
+    "Python.analyze_model_shape.executor": "Run",
+    "Python.check_detection_head.executor": "Run",
+    "Python.model_analysis.executor": "Run",
+    "Python.test_v12detect.executor": "Run",
+    "Python.test_yolov8_segment.executor": "Run",
+    "Python.text01.executor": "Run",
+    "RunOnceActivity.ShowReadmeOnStart": "true",
+    "ignore.virus.scanning.warn.message": "true",
+    "last_opened_file_path": "D:/ysj/QuuDet-main02/cfg/component/neck",
+    "node.js.detected.package.eslint": "true",
+    "node.js.detected.package.tslint": "true",
+    "node.js.selected.package.eslint": "(autodetect)",
+    "node.js.selected.package.tslint": "(autodetect)",
+    "nodejs_package_manager_path": "npm",
+    "settings.editor.selected.configurable": "com.jetbrains.python.configuration.PyActiveSdkModuleConfigurable",
+    "vue.rearranger.settings.migration": "true"
+  }
+}]]></component>
+  <component name="RecentsManager">
+    <key name="CopyFile.RECENT_KEYS">
+      <recent name="D:\ysj\QuuDet-main02\cfg\component\neck" />
+      <recent name="D:\ysj\QuuDet-main02\cfg\component\backbone" />
+      <recent name="D:\ysj\QuuDet-main02\cfg\model" />
+      <recent name="D:\ysj\QuuDet-main02\datasets\voc2007" />
+      <recent name="D:\ysj\QuuDet-main02" />
+    </key>
+    <key name="MoveFile.RECENT_KEYS">
+      <recent name="D:\ysj\QuuDet-main02\tool" />
+      <recent name="D:\ysj\QuuDet-main02\cfg\component\neck" />
+    </key>
+  </component>
+  <component name="RunManager">
+    <configuration name="WTConv_small" type="PythonConfigurationType" factoryName="Python" temporary="true" nameIsGenerated="true">
+      <module name="QuuDet-main" />
+      <option name="ENV_FILES" value="" />
+      <option name="INTERPRETER_OPTIONS" value="" />
+      <option name="PARENT_ENVS" value="true" />
+      <envs>
+        <env name="PYTHONUNBUFFERED" value="1" />
+      </envs>
+      <option name="SDK_HOME" value="" />
+      <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/Addmodules" />
+      <option name="IS_MODULE_SDK" value="true" />
+      <option name="ADD_CONTENT_ROOTS" value="true" />
+      <option name="ADD_SOURCE_ROOTS" value="true" />
+      <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
+      <option name="SCRIPT_NAME" value="$PROJECT_DIR$/Addmodules/WTConv_small.py" />
+      <option name="PARAMETERS" value="" />
+      <option name="SHOW_COMMAND_LINE" value="false" />
+      <option name="EMULATE_TERMINAL" value="false" />
+      <option name="MODULE_MODE" value="false" />
+      <option name="REDIRECT_INPUT" value="false" />
+      <option name="INPUT_FILE" value="" />
+      <method v="2" />
+    </configuration>
+    <recent_temporary>
+      <list>
+        <item itemvalue="Python.WTConv_small" />
+      </list>
+    </recent_temporary>
+  </component>
+  <component name="SharedIndexes">
+    <attachedChunks>
+      <set>
+        <option value="bundled-js-predefined-d6986cc7102b-f27c65a3e318-JavaScript-PY-251.23774.444" />
+        <option value="bundled-python-sdk-890ed5b35930-d9c5bdb153f4-com.jetbrains.pycharm.pro.sharedIndexes.bundled-PY-251.23774.444" />
+      </set>
+    </attachedChunks>
+  </component>
+  <component name="SpellCheckerSettings" RuntimeDictionaries="0" Folders="0" CustomDictionaries="0" DefaultDictionary="应用程序级" UseSingleDictionary="true" transferred="true" />
+  <component name="TaskManager">
+    <task active="true" id="Default" summary="默认任务">
+      <changelist id="337ec16c-706a-494b-a0d4-c34a896e746d" name="更改" comment="" />
+      <created>1756107139770</created>
+      <option name="number" value="Default" />
+      <option name="presentableId" value="Default" />
+      <updated>1756107139770</updated>
+      <workItem from="1757904645576" duration="7409000" />
+      <workItem from="1758694500333" duration="35107000" />
+      <workItem from="1758979352193" duration="12214000" />
+      <workItem from="1759997901163" duration="4268000" />
+      <workItem from="1760074356783" duration="11310000" />
+      <workItem from="1760153298705" duration="3145000" />
+      <workItem from="1760499363598" duration="69609000" />
+      <workItem from="1761545937010" duration="2326000" />
+      <workItem from="1761550954327" duration="125512000" />
+      <workItem from="1762605481625" duration="8024000" />
+      <workItem from="1763705020886" duration="77900000" />
+      <workItem from="1764915850291" duration="1488000" />
+      <workItem from="1764942194392" duration="29424000" />
+    </task>
+    <servers />
+  </component>
+  <component name="TypeScriptGeneratedFilesManager">
+    <option name="version" value="3" />
+  </component>
+  <component name="com.intellij.coverage.CoverageDataManagerImpl">
+    <SUITE FILE_PATH="coverage/QuuDet_main02$analyze_model_shape.coverage" NAME="analyze_model_shape 覆盖结果" MODIFIED="1761027364359" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$test_yolov8_segment.coverage" NAME="test_yolov8_segment 覆盖结果" MODIFIED="1765169614659" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$check_detection_head.coverage" NAME="check_detection_head 覆盖结果" MODIFIED="1758987007046" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$WTConv_small.coverage" NAME="WTConv_small 覆盖结果" MODIFIED="1760077233924" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$/Addmodules" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$Doctests__yoloms__.coverage" NAME="Doctests (yoloms 内) 覆盖结果" MODIFIED="1761020068592" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$/Addmodules" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$model_analysis.coverage" NAME="model_analysis 覆盖结果" MODIFIED="1761021280139" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$text01.coverage" NAME="text01 覆盖结果" MODIFIED="1760514972949" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+    <SUITE FILE_PATH="coverage/QuuDet_main02$test_v12detect.coverage" NAME="test_v12detect 覆盖结果" MODIFIED="1764752199290" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
+  </component>
+</project>

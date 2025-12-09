@@ -278,6 +278,95 @@ def bbox_iou(box1, box2, xywh=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7
         return iou - (c_area - union) / c_area  # GIoU https://arxiv.org/pdf/1902.09630.pdf
     return iou  # IoU
 
+def probiou(obb1, obb2, eps=1e-7):
+    """
+    Calculate the IoU of oriented bounding boxes (OBB) using probability distribution.
+    
+    Args:
+        obb1 (torch.Tensor): Predicted OBBs in xywhr format, shape (N, 5).
+        obb2 (torch.Tensor): Target OBBs in xywhr format, shape (N, 5).
+        eps (float): Small value to prevent division by zero.
+    
+    Returns:
+        (torch.Tensor): IoU values, shape (N,).
+    """
+    import torch
+    
+    # Extract center, width, height, and angle
+    x1, y1, w1, h1, r1 = obb1.chunk(5, -1)
+    x2, y2, w2, h2, r2 = obb2.chunk(5, -1)
+    
+    # Calculate area
+    area1 = w1 * h1
+    area2 = w2 * h2
+    
+    # Calculate intersection using rotated box intersection
+    # This is a simplified version - for accurate results, use proper rotated box intersection
+    # For now, we'll use an approximation based on the overlap of axis-aligned bounding boxes
+    # after accounting for rotation
+    
+    # Calculate the four corners of each rotated box
+    def get_corners(x, y, w, h, r):
+        """Get four corners of rotated box."""
+        cos_r = torch.cos(r)
+        sin_r = torch.sin(r)
+        w_half = w / 2
+        h_half = h / 2
+        
+        # Corners in local coordinate system
+        corners_local = torch.stack([
+            torch.stack([-w_half, -h_half], dim=-1),
+            torch.stack([w_half, -h_half], dim=-1),
+            torch.stack([w_half, h_half], dim=-1),
+            torch.stack([-w_half, h_half], dim=-1)
+        ], dim=-2)  # (N, 4, 2)
+        
+        # Rotate corners
+        rotation_matrix = torch.stack([
+            torch.stack([cos_r, -sin_r], dim=-1),
+            torch.stack([sin_r, cos_r], dim=-1)
+        ], dim=-2)  # (N, 2, 2)
+        
+        corners_rotated = torch.matmul(corners_local, rotation_matrix.transpose(-2, -1))  # (N, 4, 2)
+        
+        # Translate to global coordinates
+        corners_global = corners_rotated + torch.stack([x, y], dim=-1).unsqueeze(-2)  # (N, 4, 2)
+        
+        return corners_global
+    
+    corners1 = get_corners(x1, y1, w1, h1, r1)  # (N, 4, 2)
+    corners2 = get_corners(x2, y2, w2, h2, r2)  # (N, 4, 2)
+    
+    # Calculate axis-aligned bounding box for intersection approximation
+    x1_min = corners1[..., 0].min(dim=-1)[0]
+    x1_max = corners1[..., 0].max(dim=-1)[0]
+    y1_min = corners1[..., 1].min(dim=-1)[0]
+    y1_max = corners1[..., 1].max(dim=-1)[0]
+    
+    x2_min = corners2[..., 0].min(dim=-1)[0]
+    x2_max = corners2[..., 0].max(dim=-1)[0]
+    y2_min = corners2[..., 1].min(dim=-1)[0]
+    y2_max = corners2[..., 1].max(dim=-1)[0]
+    
+    # Calculate intersection
+    inter_x_min = torch.max(x1_min, x2_min)
+    inter_x_max = torch.min(x1_max, x2_max)
+    inter_y_min = torch.max(y1_min, y2_min)
+    inter_y_max = torch.min(y1_max, y2_max)
+    
+    inter_w = (inter_x_max - inter_x_min).clamp(min=0)
+    inter_h = (inter_y_max - inter_y_min).clamp(min=0)
+    inter_area = inter_w * inter_h
+    
+    # Union
+    union = area1.squeeze(-1) + area2.squeeze(-1) - inter_area + eps
+    
+    # IoU
+    iou = inter_area / union
+    
+    return iou
+
+
 def xywh2xyxy(x):
     """
     Convert bounding box coordinates from (x, y, width, height) format to (x1, y1, x2, y2) format where (x1, y1) is the

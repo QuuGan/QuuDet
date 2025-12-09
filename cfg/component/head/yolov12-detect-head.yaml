@@ -1,0 +1,7 @@
+# yolov12-detect-head (Official YOLOv12 Detection Head)
+head:
+  [
+    [[in], 1, V12Detect, [nc]]
+  ]
+loss_funtion: TalOTA-anchor-free-loss
+

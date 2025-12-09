@@ -1,0 +1,7 @@
+# yolov9s
+model:
+  backbone:
+    name: yolov9s-backbone
+  neck:
+    name: yolov9s-neck
+  head: yolo-anchor-free-head

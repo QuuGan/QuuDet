@@ -64,6 +64,7 @@ def test(data,
         # Load model
 
         model = attempt_load(weights, map_location=device)  # load FP32 model
+        print("模型输出的类别数:", model.model[-1].nc)
         yaml_file = model.yaml_file
         model_parameters = model.model_parameters
         gs = max(int(model.stride.max()), 32)  # grid size (max stride)
