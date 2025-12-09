@@ -4,11 +4,31 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from utils.general import bbox_iou, bbox_alpha_iou, box_iou, box_giou, box_diou, box_ciou, xywh2xyxy
+from utils.general import bbox_iou, bbox_alpha_iou, box_iou, box_giou, box_diou, box_ciou, xywh2xyxy, xyxy2xywh
 from utils.torch_utils import is_parallel
 from utils.tal import TaskAlignedAssigner, dist2bbox, make_anchors, bbox2dist
 import utils.metrics as metrics
 import numpy as np
+from    utils.torch_utils import disable_dynamo
+
+
+def crop_mask(masks, boxes):
+    """
+    Crop masks using the provided bounding boxes.
+    
+    Args:
+        masks (torch.Tensor): Masks tensor of shape (N, H, W).
+        boxes (torch.Tensor): Bounding boxes tensor of shape (N, 4) in xyxy format.
+    
+    Returns:
+        (torch.Tensor): Cropped masks of shape (N, H, W) where only the box region is kept.
+    """
+    n, h, w = masks.shape
+    x1, y1, x2, y2 = torch.chunk(boxes, 4, 1)  # (N, 1) each
+    r = torch.arange(w, device=masks.device, dtype=x1.dtype)[None, None, :]  # (1, 1, W)
+    c = torch.arange(h, device=masks.device, dtype=x1.dtype)[None, :, None]  # (1, H, 1)
+    
+    return masks * ((r >= x1) * (r < x2) * (c >= y1) * (c < y2)).float()
 
 
 def smooth_BCE(eps=0.1):  # https://github.com/ultralytics/yolov3/issues/238#issuecomment-598028441
@@ -1840,6 +1860,725 @@ class v8DetectionLoss:
         loss[2] *= 1.5  # dfl gain
         loss_total = torch.tensor([loss[0] + loss[1] + loss[2]]).to(self.device)
         return loss.sum() * batch_size, torch.cat((loss, loss_total)).detach()
+
+
+class v8SegmentationLoss(v8DetectionLoss):
+    """Criterion class for computing training losses for YOLOv8 segmentation."""
+
+    def __init__(self, model, out_layer=-1):  # model must be de-paralleled
+        """Initialize the v8SegmentationLoss class with model parameters and mask overlap setting."""
+        super().__init__(model, out_layer)
+        # Get overlap_mask from model.args if available, otherwise default to False
+        if hasattr(model, 'args') and hasattr(model.args, 'overlap_mask'):
+            self.overlap = model.args.overlap_mask
+        else:
+            self.overlap = False
+        # Set hyperparameters for segmentation loss (box, seg, cls, dfl)
+        self.hyp = {
+            'box': 7.5,
+            'seg': 1.0,  # segmentation loss gain
+            'cls': 0.5,
+            'dfl': 1.5
+        }
+
+    def __call__(self, preds, batch):
+        """Calculate and return the combined loss for detection and segmentation."""
+        from typing import Any
+        
+        loss = torch.zeros(4, device=self.device)  # box, seg, cls, dfl
+        
+        # Handle different preds formats - for segmentation, preds should be (feats, pred_masks, proto)
+        if isinstance(preds, tuple) and len(preds) == 3:
+            feats, pred_masks, proto = preds
+        elif isinstance(preds, tuple) and len(preds) == 2:
+            # If preds is (output, (feats, pred_masks, proto))
+            if isinstance(preds[1], tuple) and len(preds[1]) == 3:
+                feats, pred_masks, proto = preds[1]
+            else:
+                feats = preds[1] if isinstance(preds[1], list) else [preds[1]]
+                # For backward compatibility, if no masks/proto, use detection only
+                pred_masks = None
+                proto = None
+        else:
+            # Fallback: assume preds is feats list
+            feats = preds if isinstance(preds, list) else [preds]
+            pred_masks = None
+            proto = None
+        
+        # Handle batch format - can be dict (segmentation) or tensor (detection)
+        if isinstance(batch, dict):
+            # Segmentation format with batch dict
+            batch_dict = batch
+        else:
+            # Detection format with targets tensor - convert to batch dict
+            targets = batch
+            batch_dict = {
+                "batch_idx": targets[:, 0:1],
+                "cls": targets[:, 1:2],
+                "bboxes": targets[:, 2:6],  # xywh format
+                "masks": None  # No masks available in detection format
+            }
+        
+        # If no masks/proto, fall back to detection loss
+        if pred_masks is None or proto is None or batch_dict.get("masks") is None:
+            # Fall back to parent class (detection loss)
+            return super().__call__(preds if isinstance(preds, (list, tuple)) else [preds], 
+                                   torch.cat((batch_dict["batch_idx"], batch_dict["cls"], batch_dict["bboxes"]), 1))
+        
+        batch_size, _, mask_h, mask_w = proto.shape  # batch size, number of masks, mask height, mask width
+        
+        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
+            (self.reg_max * 4, self.nc), 1
+        )
+        
+        # B, grids, ..
+        pred_scores = pred_scores.permute(0, 2, 1).contiguous()
+        pred_distri = pred_distri.permute(0, 2, 1).contiguous()
+        pred_masks = pred_masks.permute(0, 2, 1).contiguous()
+        
+        dtype = pred_scores.dtype
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]  # image size (h,w)
+        anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
+        
+        # Targets
+        try:
+            batch_idx = batch_dict["batch_idx"].view(-1, 1)
+            targets = torch.cat((batch_idx, batch_dict["cls"].view(-1, 1), batch_dict["bboxes"]), 1)
+            targets = self.preprocess(targets, batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+            gt_labels, gt_bboxes = targets.split((1, 4), 2)  # cls, xyxy
+            mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+        except RuntimeError as e:
+            raise TypeError(
+                "ERROR ❌ segment dataset incorrectly formatted or not a segment dataset.\n"
+                "This error can occur when incorrectly training a 'segment' model on a 'detect' dataset, "
+                "i.e. 'yolo train model=yolo11n-seg.pt data=coco8.yaml'.\nVerify your dataset is a "
+                "correctly formatted 'segment' dataset using 'data=coco8-seg.yaml' "
+                "as an example.\nSee https://docs.ultralytics.com/datasets/segment/ for help."
+            ) from e
+        
+        # Pboxes
+        pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
+        _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
+            pred_scores.detach().sigmoid(),
+            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+        )
+        
+        target_scores_sum = max(target_scores.sum(), 1)
+        
+        # Cls loss
+        # loss[2] = self.varifocal_loss(pred_scores, target_scores, target_labels) / target_scores_sum  # VFL way
+        loss[2] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
+        
+        if fg_mask.sum():
+            # Bbox loss
+            loss[0], loss[3] = self.bbox_loss(
+                pred_distri,
+                pred_bboxes,
+                anchor_points,
+                target_bboxes / stride_tensor,
+                target_scores,
+                target_scores_sum,
+                fg_mask,
+            )
+            
+            # Masks loss
+            masks = batch_dict["masks"].to(self.device).float()
+            if tuple(masks.shape[-2:]) != (mask_h, mask_w):  # downsample
+                masks = F.interpolate(masks[None], (mask_h, mask_w), mode="nearest")[0]
+            loss[1] = self.calculate_segmentation_loss(
+                fg_mask, masks, target_gt_idx, target_bboxes, batch_idx, proto, pred_masks, imgsz, self.overlap
+            )
+        # WARNING: lines below prevent Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
+        else:
+            loss[1] += (proto * 0).sum() + (pred_masks * 0).sum()  # inf sums may lead to nan loss
+        
+        loss[0] *= self.hyp['box']  # box gain
+        loss[1] *= self.hyp['box']  # seg gain
+        loss[2] *= self.hyp['cls']  # cls gain
+        loss[3] *= self.hyp['dfl']  # dfl gain
+        
+        return loss * batch_size, loss.detach()  # loss(box, seg, cls, dfl)
+
+    @staticmethod
+    def single_mask_loss(
+        gt_mask: torch.Tensor, pred: torch.Tensor, proto: torch.Tensor, xyxy: torch.Tensor, area: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Compute the instance segmentation loss for a single image.
+
+        Args:
+            gt_mask (torch.Tensor): Ground truth mask of shape (N, H, W), where N is the number of objects.
+            pred (torch.Tensor): Predicted mask coefficients of shape (N, 32).
+            proto (torch.Tensor): Prototype masks of shape (32, H, W).
+            xyxy (torch.Tensor): Ground truth bounding boxes in xyxy format, normalized to [0, 1], of shape (N, 4).
+            area (torch.Tensor): Area of each ground truth bounding box of shape (N,).
+
+        Returns:
+            (torch.Tensor): The calculated mask loss for a single image.
+
+        Notes:
+            The function uses the equation pred_mask = torch.einsum('in,nhw->ihw', pred, proto) to produce the
+            predicted masks from the prototype masks and predicted mask coefficients.
+        """
+        pred_mask = torch.einsum("in,nhw->ihw", pred, proto)  # (n, 32) @ (32, 80, 80) -> (n, 80, 80)
+        loss = F.binary_cross_entropy_with_logits(pred_mask, gt_mask, reduction="none")
+        return (crop_mask(loss, xyxy).mean(dim=(1, 2)) / area).sum()
+
+    def calculate_segmentation_loss(
+        self,
+        fg_mask: torch.Tensor,
+        masks: torch.Tensor,
+        target_gt_idx: torch.Tensor,
+        target_bboxes: torch.Tensor,
+        batch_idx: torch.Tensor,
+        proto: torch.Tensor,
+        pred_masks: torch.Tensor,
+        imgsz: torch.Tensor,
+        overlap: bool,
+    ) -> torch.Tensor:
+        """
+        Calculate the loss for instance segmentation.
+
+        Args:
+            fg_mask (torch.Tensor): A binary tensor of shape (BS, N_anchors) indicating which anchors are positive.
+            masks (torch.Tensor): Ground truth masks of shape (BS, H, W) if `overlap` is False, otherwise (BS, ?, H, W).
+            target_gt_idx (torch.Tensor): Indexes of ground truth objects for each anchor of shape (BS, N_anchors).
+            target_bboxes (torch.Tensor): Ground truth bounding boxes for each anchor of shape (BS, N_anchors, 4).
+            batch_idx (torch.Tensor): Batch indices of shape (N_labels_in_batch, 1).
+            proto (torch.Tensor): Prototype masks of shape (BS, 32, H, W).
+            pred_masks (torch.Tensor): Predicted masks for each anchor of shape (BS, N_anchors, 32).
+            imgsz (torch.Tensor): Size of the input image as a tensor of shape (2), i.e., (H, W).
+            overlap (bool): Whether the masks in `masks` tensor overlap.
+
+        Returns:
+            (torch.Tensor): The calculated loss for instance segmentation.
+
+        Notes:
+            The batch loss can be computed for improved speed at higher memory usage.
+            For example, pred_mask can be computed as follows:
+                pred_mask = torch.einsum('in,nhw->ihw', pred, proto)  # (i, 32) @ (32, 160, 160) -> (i, 160, 160)
+        """
+        _, _, mask_h, mask_w = proto.shape
+        
+        loss = 0
+        
+        # Normalize to 0-1
+        target_bboxes_normalized = target_bboxes / imgsz[[1, 0, 1, 0]]
+        
+        # Areas of target bboxes
+        marea = xyxy2xywh(target_bboxes_normalized)[..., 2:].prod(2)
+        
+        # Normalize to mask size
+        mxyxy = target_bboxes_normalized * torch.tensor([mask_w, mask_h, mask_w, mask_h], device=proto.device)
+        
+        for i, single_i in enumerate(zip(fg_mask, target_gt_idx, pred_masks, proto, mxyxy, marea, masks)):
+            fg_mask_i, target_gt_idx_i, pred_masks_i, proto_i, mxyxy_i, marea_i, masks_i = single_i
+            
+            if fg_mask_i.any():
+                mask_idx = target_gt_idx_i[fg_mask_i]
+                
+                if overlap:
+                    gt_mask = masks_i == (mask_idx + 1).view(-1, 1, 1)
+                    gt_mask = gt_mask.float()
+                else:
+                    gt_mask = masks[batch_idx.view(-1) == i][mask_idx]
+                
+                loss += self.single_mask_loss(
+                    gt_mask, pred_masks_i[fg_mask_i], proto_i, mxyxy_i[fg_mask_i], marea_i[fg_mask_i]
+                )
+            # WARNING: lines below prevents Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
+            else:
+                loss += (proto * 0).sum() + (pred_masks * 0).sum()  # inf sums may lead to nan loss
+        
+        return loss / fg_mask.sum()
+
+
+class RotatedTaskAlignedAssigner(TaskAlignedAssigner):
+    """
+    Rotated Task-Aligned Assigner for oriented bounding box detection.
+    
+    This class extends TaskAlignedAssigner to work with rotated bounding boxes (xywhr format).
+    The main difference is using probiou for rotated box IoU calculation instead of regular IoU.
+    """
+    
+    @torch.no_grad()
+    def forward(self, pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt):
+        """
+        Compute the task-aligned assignment for rotated bounding boxes.
+        
+        Args:
+            pd_scores (torch.Tensor): Predicted classification scores, shape (B, N, num_classes).
+            pd_bboxes (torch.Tensor): Predicted rotated bounding boxes, shape (B, N, 5) in xywhr format.
+            anc_points (torch.Tensor): Anchor points, shape (B, N, 2).
+            gt_labels (torch.Tensor): Ground truth labels, shape (B, M, 1).
+            gt_bboxes (torch.Tensor): Ground truth rotated bounding boxes, shape (B, M, 5) in xywhr format.
+            mask_gt (torch.Tensor): Mask indicating valid ground truth boxes, shape (B, M, 1).
+        
+        Returns:
+            (tuple): target_labels, target_bboxes, target_scores, fg_mask, target_gt_idx
+        """
+        # Use probiou for rotated box IoU calculation
+        from utils.metrics import probiou
+        
+        self.bs = pd_scores.shape[0]
+        self.n_max_boxes = gt_bboxes.shape[1]
+        
+        if self.n_max_boxes == 0:
+            device = gt_bboxes.device
+            return (torch.full_like(pd_scores[..., 0], self.bg_idx).to(device),
+                    gt_bboxes, pd_scores, torch.zeros_like(pd_scores[..., 0]).to(device),
+                    torch.zeros_like(pd_scores[..., 0]).to(device))
+        
+        mask_gt = mask_gt.bool()  # (b, max_num_obj, 1)
+        
+        # Get predicted class scores and boxes
+        pd_scores = pd_scores.permute(0, 2, 1)  # (b, num_classes, h*w)
+        pd_bboxes = pd_bboxes.permute(0, 2, 1)  # (b, 5, h*w)
+        
+        # Calculate alignment metric for rotated boxes
+        gt_labels = gt_labels.long()  # (b, max_num_obj, 1)
+        ind = torch.zeros([2, self.bs, self.n_max_boxes], dtype=torch.long, device=gt_labels.device)  # 2, b, max_num_obj
+        ind[0] = torch.arange(end=self.bs, device=gt_labels.device).view(-1, 1).repeat(1, self.n_max_boxes)  # b, max_num_obj
+        ind[1] = gt_labels.squeeze(-1)  # b, max_num_obj
+        # Get the scores of each grid for each gt cls
+        bbox_scores = pd_scores[ind[0], ind[1]]  # b, max_num_obj, h*w
+        
+        # Calculate rotated box IoU using probiou
+        pd_bboxes_flat = pd_bboxes.permute(0, 2, 1)  # (b, h*w, 5)
+        overlaps = []
+        for i in range(self.bs):
+            pd_b = pd_bboxes_flat[i]  # (h*w, 5)
+            gt_b = gt_bboxes[i]  # (max_num_obj, 5)
+            
+            # Calculate IoU for each gt box
+            ious = []
+            for j in range(gt_b.shape[0]):
+                if mask_gt[i, j]:
+                    # Calculate probiou for all anchors against this gt box
+                    gt_box = gt_b[j:j+1]  # (1, 5)
+                    iou = probiou(pd_b, gt_box.expand_as(pd_b))  # (h*w,)
+                    ious.append(iou)
+                else:
+                    ious.append(torch.zeros(pd_b.shape[0], device=pd_b.device))
+            
+            if ious:
+                overlaps.append(torch.stack(ious, dim=0))  # (max_num_obj, h*w)
+            else:
+                overlaps.append(torch.zeros((self.n_max_boxes, pd_b.shape[0]), device=pd_b.device))
+        
+        overlaps = torch.stack(overlaps, dim=0)  # (b, max_num_obj, h*w)
+        
+        # Calculate alignment metric
+        align_metric = bbox_scores.pow(self.alpha) * overlaps.pow(self.beta)
+        
+        # Get topk candidates
+        topk_metrics, topk_idxs = torch.topk(align_metric, self.topk, dim=-1, largest=True)
+        topk_mask = mask_gt.expand(-1, -1, self.topk).bool()
+        topk_idxs[~topk_mask] = 0
+        
+        # Calculate alignment metric for topk
+        topk_align_metric = align_metric.gather(-1, topk_idxs)
+        
+        # Get the best matches
+        topk_align_metric_mask = topk_align_metric > 0
+        topk_idxs[~topk_align_metric_mask] = 0
+        
+        # Get target labels and boxes (use parent class method)
+        # Note: get_targets expects target_gt_idx and fg_mask, but we need to adapt for rotated boxes
+        # For rotated boxes, we need to handle 5D boxes instead of 4D
+        target_gt_idx = topk_idxs.max(dim=1)[0]  # (b, h*w)
+        fg_mask = topk_align_metric_mask.any(dim=1)  # (b, h*w)
+        
+        # Get target labels and boxes
+        batch_ind = torch.arange(end=self.bs, dtype=torch.int64, device=gt_labels.device)[..., None]
+        target_gt_idx_flat = target_gt_idx + batch_ind * self.n_max_boxes  # (b, h*w)
+        target_labels = gt_labels.long().flatten()[target_gt_idx_flat]  # (b, h*w)
+        
+        # Assigned target boxes - for rotated boxes, shape is (b, h*w, 5)
+        target_bboxes = gt_bboxes.view(-1, 5)[target_gt_idx_flat]  # (b, h*w, 5)
+        
+        # Assigned target scores
+        target_labels.clamp_(0)
+        target_scores = torch.zeros((target_labels.shape[0], target_labels.shape[1], self.num_classes),
+                                    dtype=torch.int64,
+                                    device=target_labels.device)  # (b, h*w, num_classes)
+        target_scores.scatter_(2, target_labels.unsqueeze(-1), 1)
+        
+        fg_scores_mask = fg_mask[:, :, None].repeat(1, 1, self.num_classes)  # (b, h*w, num_classes)
+        target_scores = torch.where(fg_scores_mask > 0, target_scores, 0)
+        
+        return target_labels, target_bboxes, target_scores, fg_mask, target_gt_idx
+
+
+class RotatedBboxLoss(BboxLoss):
+    """Criterion class for computing training losses for rotated bounding boxes."""
+
+    def __init__(self, reg_max: int):
+        """Initialize the RotatedBboxLoss module with regularization maximum and DFL settings."""
+        super().__init__(reg_max, use_dfl=True)
+        self.dfl_loss = self._df_loss if reg_max > 1 else None
+
+    def forward(
+        self,
+        pred_dist: torch.Tensor,
+        pred_bboxes: torch.Tensor,
+        anchor_points: torch.Tensor,
+        target_bboxes: torch.Tensor,
+        target_scores: torch.Tensor,
+        target_scores_sum: torch.Tensor,
+        fg_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute IoU and DFL losses for rotated bounding boxes."""
+        from utils.metrics import probiou
+        from utils.general import xywh2xyxy
+        
+        weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
+        iou = probiou(pred_bboxes[fg_mask], target_bboxes[fg_mask])
+        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        # DFL loss
+        if self.dfl_loss:
+            target_ltrb = bbox2dist(anchor_points, xywh2xyxy(target_bboxes[..., :4]), self.reg_max - 1)
+            loss_dfl = self.dfl_loss(pred_dist[fg_mask].view(-1, self.reg_max), target_ltrb[fg_mask]) * weight
+            loss_dfl = loss_dfl.sum() / target_scores_sum
+        else:
+            loss_dfl = torch.tensor(0.0).to(pred_dist.device)
+
+        return loss_iou, loss_dfl
+
+
+class v8OBBLoss(v8DetectionLoss):
+    """Calculates losses for object detection, classification, and box distribution in rotated YOLO models."""
+
+    def __init__(self, model, out_layer=-1):
+        """Initialize v8OBBLoss with model, assigner, and rotated bbox loss; model must be de-paralleled."""
+        super().__init__(model, out_layer)
+        self.assigner = RotatedTaskAlignedAssigner(topk=10, num_classes=self.nc, alpha=0.5, beta=6.0)
+        self.bbox_loss = RotatedBboxLoss(self.reg_max).to(self.device)
+        # Set hyperparameters for OBB loss (box, cls, dfl)
+        self.hyp = {
+            'box': 7.5,
+            'cls': 0.5,
+            'dfl': 1.5
+        }
+
+    def preprocess(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
+        """Preprocess targets for oriented bounding box detection."""
+        if targets.shape[0] == 0:
+            out = torch.zeros(batch_size, 0, 6, device=self.device)
+        else:
+            i = targets[:, 0]  # image index
+            _, counts = i.unique(return_counts=True)
+            counts = counts.to(dtype=torch.int32)
+            out = torch.zeros(batch_size, counts.max(), 6, device=self.device)
+            for j in range(batch_size):
+                matches = i == j
+                if n := matches.sum():
+                    bboxes = targets[matches, 2:]
+                    bboxes[..., :4].mul_(scale_tensor)
+                    out[j, :n] = torch.cat([targets[matches, 1:2], bboxes], dim=-1)
+        return out
+
+    def __call__(self, preds, batch):
+        """Calculate and return the loss for oriented bounding box detection."""
+        from typing import Any
+        
+        loss = torch.zeros(3, device=self.device)  # box, cls, dfl
+        
+        # Handle different preds formats
+        if isinstance(preds, tuple) and len(preds) == 2:
+            if isinstance(preds[0], list):
+                feats, pred_angle = preds
+            else:
+                feats, pred_angle = preds[1]
+        else:
+            # Fallback: assume preds is feats list
+            feats = preds if isinstance(preds, list) else [preds]
+            pred_angle = None
+        
+        # Handle batch format - can be dict (OBB) or tensor (detection)
+        if isinstance(batch, dict):
+            # OBB format with batch dict
+            batch_dict = batch
+        else:
+            # Detection format with targets tensor - convert to batch dict
+            targets = batch
+            batch_dict = {
+                "batch_idx": targets[:, 0:1],
+                "cls": targets[:, 1:2],
+                "bboxes": targets[:, 2:7] if targets.shape[1] >= 7 else targets[:, 2:6],  # xywhr or xywh format
+                "masks": None
+            }
+        
+        # If no angle prediction, fall back to detection loss
+        if pred_angle is None:
+            return super().__call__(preds if isinstance(preds, (list, tuple)) else [preds], 
+                                   torch.cat((batch_dict["batch_idx"], batch_dict["cls"], batch_dict["bboxes"][..., :4]), 1))
+        
+        batch_size = pred_angle.shape[0]  # batch size
+        
+        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
+            (self.reg_max * 4, self.nc), 1
+        )
+        
+        # b, grids, ..
+        pred_scores = pred_scores.permute(0, 2, 1).contiguous()
+        pred_distri = pred_distri.permute(0, 2, 1).contiguous()
+        pred_angle = pred_angle.permute(0, 2, 1).contiguous()
+        
+        dtype = pred_scores.dtype
+        imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]  # image size (h,w)
+        anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
+        
+        # targets
+        try:
+            batch_idx = batch_dict["batch_idx"].view(-1, 1)
+            targets = torch.cat((batch_idx, batch_dict["cls"].view(-1, 1), batch_dict["bboxes"].view(-1, 5)), 1)
+            rw, rh = targets[:, 4] * imgsz[0].item(), targets[:, 5] * imgsz[1].item()
+            targets = targets[(rw >= 2) & (rh >= 2)]  # filter rboxes of tiny size to stabilize training
+            targets = self.preprocess(targets, batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+            gt_labels, gt_bboxes = targets.split((1, 5), 2)  # cls, xywhr
+            mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+        except RuntimeError as e:
+            raise TypeError(
+                "ERROR ❌ OBB dataset incorrectly formatted or not a OBB dataset.\n"
+                "This error can occur when incorrectly training a 'OBB' model on a 'detect' dataset, "
+                "i.e. 'yolo train model=yolo11n-obb.pt data=coco8.yaml'.\nVerify your dataset is a "
+                "correctly formatted 'OBB' dataset using 'data=dota8.yaml' "
+                "as an example.\nSee https://docs.ultralytics.com/datasets/obb/ for help."
+            ) from e
+        
+        # Pboxes
+        pred_bboxes = self.bbox_decode(anchor_points, pred_distri, pred_angle)  # xywhr, (b, h*w, 5)
+        bboxes_for_assigner = pred_bboxes.clone().detach()
+        # Only the first four elements need to be scaled
+        bboxes_for_assigner[..., :4] *= stride_tensor
+        
+        _, target_bboxes, target_scores, fg_mask, _ = self.assigner(
+            pred_scores.detach().sigmoid(),
+            bboxes_for_assigner.type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+        )
+        
+        target_scores_sum = max(target_scores.sum(), 1)
+        
+        # Cls loss
+        # loss[1] = self.varifocal_loss(pred_scores, target_scores, target_labels) / target_scores_sum  # VFL way
+        loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
+        
+        # Bbox loss
+        if fg_mask.sum():
+            target_bboxes[..., :4] /= stride_tensor
+            loss[0], loss[2] = self.bbox_loss(
+                pred_distri, pred_bboxes, anchor_points, target_bboxes, target_scores, target_scores_sum, fg_mask
+            )
+        else:
+            loss[0] += (pred_angle * 0).sum()
+        
+        loss[0] *= self.hyp['box']  # box gain
+        loss[1] *= self.hyp['cls']  # cls gain
+        loss[2] *= self.hyp['dfl']  # dfl gain
+        
+        return loss * batch_size, loss.detach()  # loss(box, cls, dfl)
+
+    def bbox_decode(
+        self, anchor_points: torch.Tensor, pred_dist: torch.Tensor, pred_angle: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Decode predicted object bounding box coordinates from anchor points and distribution.
+
+        Args:
+            anchor_points (torch.Tensor): Anchor points, (h*w, 2).
+            pred_dist (torch.Tensor): Predicted rotated distance, (bs, h*w, 4).
+            pred_angle (torch.Tensor): Predicted angle, (bs, h*w, 1).
+
+        Returns:
+            (torch.Tensor): Predicted rotated bounding boxes with angles, (bs, h*w, 5).
+        """
+        if self.use_dfl:
+            b, a, c = pred_dist.shape  # batch, anchors, channels
+            pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.type(pred_dist.dtype))
+        return torch.cat((dist2rbox(pred_dist, pred_angle, anchor_points), pred_angle), dim=-1)
+
+
+class E2EDetectLoss:
+    """
+    Criterion class for computing training losses for end-to-end detection (YOLOv10).
+    
+    This loss function implements dual-assignment training with:
+    - One2Many loss: Uses v8DetectionLoss with topk=10 (multiple positive assignments)
+    - One2One loss: Uses v8DetectionLoss with topk=1 (single positive assignment)
+    
+    This is compatible with V10Detect which outputs dictionary format:
+    - one2many: List of (bs, no, h, w) tensors
+    - one2one: List of (bs, no, h, w) tensors
+    
+    Based on official YOLOv10 implementation.
+    """
+    
+    def __init__(self, model, out_layer=-1):
+        """
+        Initialize E2EDetectLoss with one-to-many and one-to-one detection losses.
+        
+        Args:
+            model: The model containing the V10Detect head
+            out_layer: Index of the detection head layer (default: -1)
+        """
+        device = next(model.parameters()).device
+        self.device = device
+        
+        # Get V10Detect module to access its properties
+        m = model.model[out_layer] if hasattr(model, 'model') else model[out_layer]
+        
+        # Create v8DetectionLoss instances with different topk values
+        # For one2many: use topk=10 (multiple positive assignments)
+        self.one2many = self._create_v8_loss_with_topk(model, out_layer, tal_topk=10, device=device)
+        
+        # For one2one: use topk=1 (single positive assignment)
+        self.one2one = self._create_v8_loss_with_topk(model, out_layer, tal_topk=1, device=device)
+    
+    def _create_v8_loss_with_topk(self, model, out_layer, tal_topk, device):
+        """Create a v8DetectionLoss-like instance with custom topk."""
+        class V8LossWithTopk:
+            def __init__(self, model, out_layer, tal_topk, device):
+                m = model.model[out_layer] if hasattr(model, 'model') else model[out_layer]
+                self.bce = nn.BCEWithLogitsLoss(reduction='none')
+                self.stride = m.stride
+                self.nc = m.nc
+                self.no = m.no
+                self.reg_max = getattr(m, 'reg_max', 16)  # Default to 16 for DFL
+                self.device = device
+                self.use_dfl = self.reg_max > 1
+                self.assigner = TaskAlignedAssigner(topk=tal_topk, num_classes=self.nc, alpha=0.5, beta=6.0)
+                self.bbox_loss = BboxLoss(self.reg_max - 1, use_dfl=self.use_dfl).to(device)
+                self.proj = torch.arange(self.reg_max, dtype=torch.float, device=device)
+            
+            def preprocess(self, targets, batch_size, scale_tensor):
+                """Preprocesses the target counts and matches with the input batch size."""
+                if targets.shape[0] == 0:
+                    out = torch.zeros(batch_size, 0, 5, device=self.device)
+                else:
+                    i = targets[:, 0]
+                    _, counts = i.unique(return_counts=True)
+                    counts = counts.to(dtype=torch.int32)
+                    out = torch.zeros(batch_size, counts.max(), 5, device=self.device)
+                    for j in range(batch_size):
+                        matches = i == j
+                        n = matches.sum()
+                        if n:
+                            out[j, :n] = targets[matches, 1:]
+                    out[..., 1:5] = metrics.xywh2xyxy(out[..., 1:5].mul_(scale_tensor))
+                return out
+            
+            def bbox_decode(self, anchor_points, pred_dist):
+                """Decode predicted object bounding box coordinates from anchor points and distribution."""
+                if self.use_dfl:
+                    b, a, c = pred_dist.shape
+                    pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.type(pred_dist.dtype))
+                return dist2bbox(pred_dist, anchor_points, xywh=False)
+            
+            def __call__(self, preds, targets):
+                """Calculate loss for predictions (V10Detect format)."""
+                loss = torch.zeros(3, device=self.device)  # box, cls, dfl
+                
+                # Handle V10Detect output format: list of (bs, no, h, w) tensors
+                feats = preds[1] if isinstance(preds, tuple) else preds
+                
+                # Extract predictions
+                pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
+                    (self.reg_max * 4, self.nc), 1)
+                
+                pred_scores = pred_scores.permute(0, 2, 1).contiguous()
+                pred_distri = pred_distri.permute(0, 2, 1).contiguous()
+                
+                dtype = pred_scores.dtype
+                batch_size = pred_scores.shape[0]
+                imgsz = torch.tensor(feats[0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+                anchor_points, stride_tensor = make_anchors(feats, self.stride, 0.5)
+                
+                # Preprocess targets
+                targets_tensor = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+                gt_labels, gt_bboxes = targets_tensor.split((1, 4), 2)
+                mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0)
+                
+                # Decode predictions
+                pred_bboxes = self.bbox_decode(anchor_points, pred_distri)
+                
+                # Task-aligned assignment
+                _, target_bboxes, target_scores, fg_mask, _ = self.assigner(
+                    pred_scores.detach().sigmoid(),
+                    (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+                    anchor_points * stride_tensor, gt_labels, gt_bboxes, mask_gt)
+                
+                target_scores_sum = max(target_scores.sum(), torch.ones(1).squeeze())
+                
+                # Classification loss
+                loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum
+                
+                # Bbox loss
+                if fg_mask.sum():
+                    target_bboxes /= stride_tensor
+                    loss[0], loss[2] = self.bbox_loss(pred_distri, pred_bboxes, anchor_points, target_bboxes, target_scores,
+                                                      target_scores_sum, fg_mask)
+                
+                loss[0] *= 7.5  # box gain
+                loss[1] *= 0.5  # cls gain
+                loss[2] *= 1.5  # dfl gain
+                
+                loss_total = torch.tensor([loss[0] + loss[1] + loss[2]]).to(self.device)
+                return loss.sum() * batch_size, torch.cat((loss, loss_total)).detach()
+        
+        return V8LossWithTopk(model, out_layer, tal_topk, device)
+    
+    def __call__(self, preds, targets):
+        """
+        Calculate the sum of one2many and one2one losses.
+        
+        Args:
+            preds: Model predictions from V10Detect. Can be:
+                - Dictionary: {"one2many": [...], "one2one": [...]} (from V10Detect training)
+                - Tuple: (inference_output, training_features)
+                - List: Direct feature list (fallback to one2many)
+            targets: Tensor of shape (N, 6) with format [batch_idx, cls, x, y, w, h]
+        
+        Returns:
+            tuple: (total_loss, loss_components)
+                - total_loss: Sum of all losses multiplied by batch size
+                - loss_components: Tensor containing [box_loss, cls_loss, dfl_loss, total_loss]
+        """
+        # Extract predictions from tuple if needed
+        if isinstance(preds, tuple):
+            preds = preds[1]  # Get training features
+        
+        # Handle dictionary format from V10Detect
+        if isinstance(preds, dict):
+            one2many_preds = preds["one2many"]
+            one2one_preds = preds["one2one"]
+        else:
+            # Fallback: if not dict, assume it's one2many format
+            one2many_preds = preds
+            one2one_preds = preds
+        
+        # Calculate one2many loss (topk=10)
+        loss_one2many = self.one2many(one2many_preds, targets)
+        
+        # Calculate one2one loss (topk=1)
+        loss_one2one = self.one2one(one2one_preds, targets)
+        
+        # Combine losses
+        # loss_one2many[0] = total_loss * batch_size
+        # loss_one2many[1] = [box_loss, cls_loss, dfl_loss, total_loss]
+        total_loss = loss_one2many[0] + loss_one2one[0]
+        loss_components = loss_one2many[1] + loss_one2one[1]
+        
+        return total_loss, loss_components
 
 
 class ComputeLossYOLOv1:

@@ -1,0 +1,96 @@
+# COCO 2017 dataset configuration file
+# This file defines the dataset paths and class information for COCO 2017 dataset in YOLO format
+
+# Dataset paths
+# Path to the training set file list (contains paths to training images)
+train: D:\DATA\COCO2017_YOLO\train.txt
+# Path to the validation set file list (contains paths to validation images)
+val: D:\DATA\COCO2017_YOLO\val.txt
+# Path to the test set file list (contains paths to test images)
+test: D:\DATA\COCO2017_YOLO\test.txt
+
+# Class information
+# Number of classes in the dataset
+nc: 80  # number of classes
+# List of class names in order (class index corresponds to list position, starting from 0)
+names:
+  - person
+  - bicycle
+  - car
+  - motorcycle
+  - airplane
+  - bus
+  - train
+  - truck
+  - boat
+  - traffic light
+  - fire hydrant
+  - stop sign
+  - parking meter
+  - bench
+  - bird
+  - cat
+  - dog
+  - horse
+  - sheep
+  - cow
+  - elephant
+  - bear
+  - zebra
+  - giraffe
+  - backpack
+  - umbrella
+  - handbag
+  - tie
+  - suitcase
+  - frisbee
+  - skis
+  - snowboard
+  - sports ball
+  - kite
+  - baseball bat
+  - baseball glove
+  - skateboard
+  - surfboard
+  - tennis racket
+  - bottle
+  - wine glass
+  - cup
+  - fork
+  - knife
+  - spoon
+  - bowl
+  - banana
+  - apple
+  - sandwich
+  - orange
+  - broccoli
+  - carrot
+  - hot dog
+  - pizza
+  - donut
+  - cake
+  - chair
+  - couch
+  - potted plant
+  - bed
+  - dining table
+  - toilet
+  - tv
+  - laptop
+  - mouse
+  - remote
+  - keyboard
+  - cell phone
+  - microwave
+  - oven
+  - toaster
+  - sink
+  - refrigerator
+  - book
+  - clock
+  - vase
+  - scissors
+  - teddy bear
+  - hair drier
+  - toothbrush

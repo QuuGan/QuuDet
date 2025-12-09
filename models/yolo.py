@@ -1,7 +1,10 @@
 import argparse
 import logging
 import sys
+import math
 from copy import deepcopy
+from typing import Union
+
 import yaml
 import warnings
 
@@ -15,10 +18,12 @@ from models.experimental import *
 from utils.autoanchor import check_anchor_order
 from utils.general import make_divisible, check_file, set_logging, xywh2xyxy
 from utils.torch_utils import time_synchronized, fuse_conv_and_bn, model_info, scale_img, initialize_weights, \
-    select_device, copy_attr
+    select_device, copy_attr,disable_dynamo
 from utils.loss import SigmoidBin
-from utils.tal import dist2bbox, make_anchors
-from models.block import DFL, Proto
+from utils.tal import dist2bbox, dist2rbox, make_anchors
+from models.block import (DFL, Proto,RepNCSPELAN4,ADown,SPPELAN,ELAN1,AConv,SCDown,PSA,C2fCIB,C2f,C3k2,C3k,C2PSA,A2C2f,DSConv,DSC3k2,HyperACE,DownsampleConv,FullPAD_Tunnel,
+                          )
+
 import os
 
 try:
@@ -64,7 +69,6 @@ class YOLOv1_Detect(nn.Module):
                                       device=z.device)
         box @= convert_matrix
         return (box, score)
-
 
 class Detect(nn.Module):
     stride = None  # strides computed during build
@@ -140,6 +144,172 @@ class Detect(nn.Module):
         return (box, score)
 
 
+class DetectV10(nn.Module):
+    """
+    Official YOLOv10 Detect base class with end-to-end support.
+    Based on official YOLOv10 implementation.
+    """
+    dynamic = False  # force grid reconstruction
+    export = False  # export mode
+    format = None  # export format
+    end2end = False  # end2end
+    max_det = 300  # max_det
+    shape = None
+    anchors = torch.empty(0)  # init
+    strides = torch.empty(0)  # init
+    legacy = False  # backward compatibility for v3/v5/v8/v9 models
+    xyxy = False  # xyxy or xywh output
+
+    def __init__(self, nc: int = 80, ch: tuple = ()):
+        super().__init__()
+        self.nc = nc  # number of classes
+        self.nl = len(ch)  # number of detection layers
+        self.reg_max = 16  # DFL channels (ch[0] // 16 to scale 4/8/12/16/20 for n/s/m/l/x)
+        self.no = nc + self.reg_max * 4  # number of outputs per anchor
+        self.stride = torch.zeros(self.nl)  # strides computed during build
+        c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))  # channels
+        self.cv2 = nn.ModuleList(
+            nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+        )
+        self.cv3 = (
+            nn.ModuleList(nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch)
+            if self.legacy
+            else nn.ModuleList(
+                nn.Sequential(
+                    nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),
+                    nn.Sequential(DWConv(c3, c3, 3), Conv(c3, c3, 1)),
+                    nn.Conv2d(c3, self.nc, 1),
+                )
+                for x in ch
+            )
+        )
+        self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+        if self.end2end:
+            self.one2one_cv2 = deepcopy(self.cv2)
+            self.one2one_cv3 = deepcopy(self.cv3)
+
+    def forward(self, x: list[torch.Tensor]) -> Union[list[torch.Tensor], tuple]:
+        if self.end2end:
+            return self.forward_end2end(x)
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:  # Training path
+            return x
+        y = self._inference(x)
+        return y if self.export else (y, x)
+
+    def forward_end2end(self, x: list[torch.Tensor]) -> Union[dict, tuple]:
+        x_detach = [xi.detach() for xi in x]
+        one2one = [
+            torch.cat((self.one2one_cv2[i](x_detach[i]), self.one2one_cv3[i](x_detach[i])), 1) for i in range(self.nl)
+        ]
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:  # Training path
+            return {"one2many": x, "one2one": one2one}
+        y = self._inference(one2one)
+        y = self.postprocess(y.permute(0, 2, 1), self.max_det, self.nc)
+        return y if self.export else (y, {"one2many": x, "one2one": one2one})
+
+    @disable_dynamo
+    def _inference(self, x: list[torch.Tensor]) -> torch.Tensor:
+        # Inference path
+        shape = x[0].shape  # BCHW
+        x_cat = torch.cat([xi.view(shape[0], self.no, -1) for xi in x], 2)
+        if self.format != "imx" and (self.dynamic or self.shape != shape):
+            self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
+            self.shape = shape
+
+        if self.export and self.format in {"saved_model", "pb", "tflite", "edgetpu", "tfjs"}:  # avoid TF FlexSplitV ops
+            box = x_cat[:, : self.reg_max * 4]
+            cls = x_cat[:, self.reg_max * 4 :]
+        else:
+            box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
+
+        if self.export and self.format in {"tflite", "edgetpu"}:
+            # Precompute normalization factor to increase numerical stability
+            # See https://github.com/ultralytics/ultralytics/issues/7371
+            grid_h = shape[2]
+            grid_w = shape[3]
+            grid_size = torch.tensor([grid_w, grid_h, grid_w, grid_h], device=box.device).reshape(1, 4, 1)
+            norm = self.strides / (self.stride[0] * grid_size)
+            dbox = self.decode_bboxes(self.dfl(box) * norm, self.anchors.unsqueeze(0) * norm[:, :2])
+        else:
+            dbox = self.decode_bboxes(self.dfl(box), self.anchors.unsqueeze(0)) * self.strides
+
+        if self.export and self.format == "imx":
+            return dbox.transpose(1, 2), cls.sigmoid().permute(0, 2, 1)
+        return torch.cat((dbox, cls.sigmoid()), 1)
+
+    def bias_init(self):
+        m = self  # self.model[-1]  # Detect() module
+        # cf = torch.bincount(torch.tensor(np.concatenate(dataset.labels, 0)[:, 0]).long(), minlength=nc) + 1
+        # ncf = math.log(0.6 / (m.nc - 0.999999)) if cf is None else torch.log(cf / cf.sum())  # nominal class frequency
+        for a, b, s in zip(m.cv2, m.cv3, m.stride):  # from
+            a[-1].bias.data[:] = 1.0  # box
+            b[-1].bias.data[: m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+        if self.end2end:
+            for a, b, s in zip(m.one2one_cv2, m.one2one_cv3, m.stride):  # from
+                a[-1].bias.data[:] = 1.0  # box
+                b[-1].bias.data[: m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+
+    def decode_bboxes(self, bboxes: torch.Tensor, anchors: torch.Tensor, xywh: bool = True) -> torch.Tensor:
+        return dist2bbox(
+            bboxes,
+            anchors,
+            xywh=xywh and not self.end2end and not self.xyxy,
+            dim=1,
+        )
+
+    @staticmethod
+    def postprocess(preds: torch.Tensor, max_det: int, nc: int = 80) -> torch.Tensor:
+        batch_size, anchors, _ = preds.shape  # i.e. shape(16,8400,84)
+        boxes, scores = preds.split([4, nc], dim=-1)
+        index = scores.amax(dim=-1).topk(min(max_det, anchors))[1].unsqueeze(-1)
+        boxes = boxes.gather(dim=1, index=index.repeat(1, 1, 4))
+        scores = scores.gather(dim=1, index=index.repeat(1, 1, nc))
+        scores, index = scores.flatten(1).topk(min(max_det, anchors))
+        i = torch.arange(batch_size)[..., None]  # batch indices
+        return torch.cat([boxes[i, index // nc], scores[..., None], (index % nc)[..., None].float()], dim=-1)
+
+
+class V10Detect(DetectV10):
+    """
+    Official YOLOv10 Detection head from https://arxiv.org/pdf/2405.14458.
+    
+    This class implements the YOLOv10 detection head with dual-assignment training and consistent dual predictions
+    for improved efficiency and performance.
+    """
+    end2end = True
+
+    def __init__(self, nc: int = 80, ch: tuple = ()):
+        """
+        Initialize the v10Detect object with the specified number of classes and input channels.
+
+        Args:
+            nc (int): Number of classes.
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, ch)
+
+        c3 = max(ch[0], min(self.nc, 100))  # channels
+
+        # Light cls head
+        self.cv3 = nn.ModuleList(
+            nn.Sequential(
+                nn.Sequential(Conv(x, x, 3, g=x), Conv(x, c3, 1)),
+                nn.Sequential(Conv(c3, c3, 3, g=c3), Conv(c3, c3, 1)),
+                nn.Conv2d(c3, self.nc, 1),
+            )
+            for x in ch
+        )
+        self.one2one_cv3 = deepcopy(self.cv3)
+
+    def fuse(self):
+        """Remove the one2many head for inference optimization."""
+        self.cv2 = self.cv3 = nn.ModuleList([nn.Identity()] * self.nl)
+
+
 class Classify(nn.Module):
     def __init__(self, c1, c2, k=1, s=1, p=None, g=1):  # ch_in, ch_out, kernel, stride, padding, groups
         super().__init__()
@@ -148,14 +318,12 @@ class Classify(nn.Module):
         self.pool = nn.AdaptiveAvgPool2d(1)  # to x(b,c_,1,1)
         self.drop = nn.Dropout(p=0.0, inplace=True)
         self.linear = nn.Linear(c_, c2)  # to x(b,c2)
-
     def forward(self, x):
         """Performs a forward pass of the YOLO model on input image data."""
         if isinstance(x, list):
             x = torch.cat(x, 1)
         x = self.linear(self.drop(self.pool(self.conv(x)).flatten(1)))
         return x if self.training else x.softmax(1)
-
 
 class DetectAnchorFree(nn.Module):
     """YOLOv8 Detect head for detection models."""
@@ -164,6 +332,7 @@ class DetectAnchorFree(nn.Module):
     shape = None
     anchors = torch.empty(0)  # init
     strides = torch.empty(0)  # init
+    legacy = False
 
     # def __init__(self, nc=80, ch=(), only_classification=False):  # detection layer
     def __init__(self, nc=80, ch=()):
@@ -176,7 +345,18 @@ class DetectAnchorFree(nn.Module):
         c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))  # channels
         self.cv2 = nn.ModuleList(
             nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch)
-        self.cv3 = nn.ModuleList(nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch)
+        self.cv3 = (
+            nn.ModuleList(nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch)
+            if self.legacy
+            else nn.ModuleList(
+                nn.Sequential(
+                    nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),
+                    nn.Sequential(DWConv(c3, c3, 3), Conv(c3, c3, 1)),
+                    nn.Conv2d(c3, self.nc, 1),
+                )
+                for x in ch
+            )
+        )
         self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
         self.anchors = None
         # self.only_classification = only_classification
@@ -218,6 +398,438 @@ class DetectAnchorFree(nn.Module):
         values, _ = torch.max(y[:, :, 4:], dim=2)
         y = torch.cat((y[:, :, :4], values.unsqueeze(2), y[:, :, 4:]), dim=2)
         return y if self.export else (y, x)
+
+    def bias_init(self):
+        """Initialize Detect() biases, WARNING: requires stride availability."""
+        m = self  # self.model[-1]  # Detect() module
+        # cf = torch.bincount(torch.tensor(np.concatenate(dataset.labels, 0)[:, 0]).long(), minlength=nc) + 1
+        # ncf = math.log(0.6 / (m.nc - 0.999999)) if cf is None else torch.log(cf / cf.sum())  # nominal class frequency
+        for a, b, s in zip(m.cv2, m.cv3, m.stride):  # from
+            a[-1].bias.data[:] = 1.0  # box
+            b[-1].bias.data[:m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+
+
+class OBBAnchorFree(DetectAnchorFree):
+    """
+    YOLOv8 OBB detection head for detection with rotation models.
+    
+    This class extends DetectAnchorFree to include oriented bounding box prediction with rotation angles.
+    
+    Attributes:
+        ne (int): Number of extra parameters (angle).
+        cv4 (nn.ModuleList): Convolution layers for angle prediction.
+        angle (torch.Tensor): Predicted rotation angles.
+    
+    Methods:
+        forward: Concatenate and return predicted bounding boxes and class probabilities.
+        decode_bboxes: Decode rotated bounding boxes.
+    
+    Examples:
+        Create an OBBAnchorFree head
+        >>> obb = OBBAnchorFree(nc=80, ne=1, ch=(256, 512, 1024))
+        >>> x = [torch.randn(1, 256, 80, 80), torch.randn(1, 512, 40, 40), torch.randn(1, 1024, 20, 20)]
+        >>> outputs = obb(x)
+    """
+    
+    def __init__(self, nc=80, ne=1, ch=()):
+        """
+        Initialize OBBAnchorFree with number of classes `nc` and layer channels `ch`.
+        
+        Args:
+            nc (int): Number of classes.
+            ne (int): Number of extra parameters (angle channels).
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, ch)
+        self.ne = ne  # number of extra parameters (angle)
+        
+        c4 = max(ch[0] // 4, self.ne)
+        self.cv4 = nn.ModuleList(
+            nn.Sequential(Conv(x, c4, 3), Conv(c4, c4, 3), nn.Conv2d(c4, self.ne, 1)) for x in ch
+        )
+    
+    def forward(self, x):
+        """Concatenate and return predicted bounding boxes and class probabilities with rotation angles."""
+        bs = x[0].shape[0]  # batch size
+        angle = torch.cat([self.cv4[i](x[i]).view(bs, self.ne, -1) for i in range(self.nl)], 2)  # OBB theta logits
+        # NOTE: set `angle` as an attribute so that `decode_bboxes` could use it.
+        angle = (angle.sigmoid() - 0.25) * math.pi  # [-pi/4, 3pi/4]
+        # angle = angle.sigmoid() * math.pi / 2  # [0, pi/2]
+        
+        if not self.training:
+            self.angle = angle
+        
+        # Get detection outputs from parent class (DetectAnchorFree)
+        if self.training:
+            x_det = super().forward(x)  # Returns list of feature maps
+            return x_det, angle
+        else:
+            y, x_det = super().forward(x)  # y: detection results, x_det: raw features (list)
+            # Reshape angle to match y's shape: (B, N, 1) where N is number of anchors
+            angle_reshaped = angle.permute(0, 2, 1)  # (B, N, 1)
+            if self.export:
+                return torch.cat([y, angle_reshaped], 2)  # (B, N, 5) where 5 is [x, y, w, h, angle]
+            else:
+                return (torch.cat([y, angle_reshaped], 2), (x_det, angle))
+    
+    def decode_bboxes(self, bboxes, anchors):
+        """Decode rotated bounding boxes."""
+        return dist2rbox(bboxes, self.angle, anchors, dim=1)
+
+
+class SegmentAnchorFree(DetectAnchorFree):
+    """
+    YOLOv8 segmentation head with anchor-free detection.
+    
+    This class extends DetectAnchorFree to include mask prediction capabilities for instance segmentation tasks.
+    
+    Attributes:
+        nm (int): Number of masks.
+        npr (int): Number of protos.
+        proto (Proto): Prototype generation module.
+        cv5 (nn.ModuleList): Convolution layers for mask coefficients.
+    
+    Methods:
+        forward: Return model outputs and mask coefficients.
+    
+    Examples:
+        Create a SegmentAnchorFree head
+        >>> segment_head = SegmentAnchorFree(nc=80, nm=32, npr=256, ch=(256, 512, 1024))
+        >>> x = [torch.randn(1, 256, 80, 80), torch.randn(1, 512, 40, 40), torch.randn(1, 1024, 20, 20)]
+        >>> outputs = segment_head(x)
+    """
+    
+    def __init__(self, nc=80, nm=32, npr=256, ch=()):
+        """
+        Initialize SegmentAnchorFree with class count, mask parameters, and channel sizes.
+        
+        Args:
+            nc (int): Number of classes.
+            nm (int): Number of masks.
+            npr (int): Number of protos.
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, ch)
+        self.nm = nm  # number of masks
+        self.npr = npr  # number of protos
+        self.proto = Proto(ch[0], self.npr, self.nm)  # protos
+        c5 = max(ch[0] // 4, self.nm)
+        self.cv5 = nn.ModuleList(
+            nn.Sequential(Conv(x, c5, 3), Conv(c5, c5, 3), nn.Conv2d(c5, self.nm, 1)) for x in ch
+        )
+    
+    def forward(self, x):
+        """Return model outputs and mask coefficients if training, otherwise return outputs and mask coefficients."""
+        p = self.proto(x[0])  # mask protos
+        bs = p.shape[0]  # batch size
+        
+        # Get detection outputs from parent class
+        if self.training:
+            # Training mode: get raw outputs (list of feature maps)
+            x_det = super().forward(x)
+            mc = torch.cat([self.cv5[i](x[i]).view(bs, self.nm, -1) for i in range(self.nl)], 2)  # mask coefficients
+            return (x_det, mc, p)
+        else:
+            # Inference mode
+            y, x_det = super().forward(x)  # y: detection results, x_det: raw features (list)
+            mc = torch.cat([self.cv5[i](x[i]).view(bs, self.nm, -1) for i in range(self.nl)], 2)  # mask coefficients
+            
+            if self.export:
+                return (torch.cat([y, mc], 1), p)
+            else:
+                return (y, (x_det, mc, p))
+
+
+class V12Detect(nn.Module):
+    """YOLOv12 Detect head for detection models (Official Implementation)."""
+    dynamic = False  # force grid reconstruction
+    export = False  # export mode
+    format = None  # export format
+    end2end = False  # end2end
+    max_det = 300  # max_det
+    shape = None
+    anchors = torch.empty(0)  # init
+    strides = torch.empty(0)  # init
+    legacy = False  # backward compatibility for v3/v5/v8/v9 models
+    xyxy = False  # xyxy or xywh output
+
+    def __init__(self, nc=80, ch=()):
+        """Initializes the YOLOv12 detection layer with specified number of classes and channels."""
+        super().__init__()
+        self.nc = nc  # number of classes
+        self.nl = len(ch)  # number of detection layers
+        self.reg_max = 16  # DFL channels (ch[0] // 16 to scale 4/8/12/16/20 for n/s/m/l/x)
+        self.no = nc + self.reg_max * 4  # number of outputs per anchor
+        self.stride = torch.zeros(self.nl)  # strides computed during build
+        c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))  # channels
+        
+        # Simplified cv2: 1 Conv + 1 Conv2d (matches official ultralytics implementation)
+        self.cv2 = nn.ModuleList(
+            nn.Sequential(Conv(x, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+        )
+        
+        # Simplified cv3: 1 Conv + 1 Conv2d (matches official ultralytics implementation)
+        self.cv3 = nn.ModuleList(
+            nn.Sequential(Conv(x, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch
+        )
+        self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+        if self.end2end:
+            self.one2one_cv2 = deepcopy(self.cv2)
+            self.one2one_cv3 = deepcopy(self.cv3)
+
+    def forward(self, x):
+        """Concatenates and returns predicted bounding boxes and class probabilities."""
+        if self.end2end:
+            return self.forward_end2end(x)
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:  # Training path
+            return x
+        y = self._inference(x)
+        return y if self.export else (y, x)
+
+    def forward_end2end(self, x):
+        """Performs forward pass with end-to-end training (one2one + one2many)."""
+        # Dynamically create one2one layers if they don't exist (for runtime end2end enabling)
+        if not hasattr(self, 'one2one_cv2') or not hasattr(self, 'one2one_cv3'):
+            self.one2one_cv2 = deepcopy(self.cv2)
+            self.one2one_cv3 = deepcopy(self.cv3)
+        
+        x_detach = [xi.detach() for xi in x]
+        one2one = [
+            torch.cat((self.one2one_cv2[i](x_detach[i]), self.one2one_cv3[i](x_detach[i])), 1) for i in range(self.nl)
+        ]
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:  # Training path
+            return {"one2many": x, "one2one": one2one}
+        y = self._inference(one2one)
+        y = self.postprocess(y.permute(0, 2, 1), self.max_det, self.nc)
+        return y if self.export else (y, {"one2many": x, "one2one": one2one})
+
+    @disable_dynamo
+    def _inference(self, x):
+        """Performs inference path for detection."""
+        # Inference path
+        shape = x[0].shape  # BCHW
+        x_cat = torch.cat([xi.view(shape[0], self.no, -1) for xi in x], 2)
+        if self.format != "imx" and (self.dynamic or self.shape != shape):
+            self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
+            self.shape = shape
+
+        if self.export and self.format in {"saved_model", "pb", "tflite", "edgetpu", "tfjs"}:  # avoid TF FlexSplitV ops
+            box = x_cat[:, : self.reg_max * 4]
+            cls = x_cat[:, self.reg_max * 4 :]
+        else:
+            box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
+
+        if self.export and self.format in {"tflite", "edgetpu"}:
+            # Precompute normalization factor to increase numerical stability
+            # See https://github.com/ultralytics/ultralytics/issues/7371
+            grid_h = shape[2]
+            grid_w = shape[3]
+            grid_size = torch.tensor([grid_w, grid_h, grid_w, grid_h], device=box.device).reshape(1, 4, 1)
+            norm = self.strides / (self.stride[0] * grid_size)
+            dbox = self.decode_bboxes(self.dfl(box) * norm, self.anchors.unsqueeze(0) * norm[:, :2])
+        else:
+            dbox = self.decode_bboxes(self.dfl(box), self.anchors.unsqueeze(0)) * self.strides
+
+        if self.export and self.format == "imx":
+            return dbox.transpose(1, 2), cls.sigmoid().permute(0, 2, 1)
+        
+        # 修复：使输出格式与 DetectAnchorFree 一致
+        y = torch.cat((dbox, cls.sigmoid()), 1)  # shape: (batch, nc+4, anchors)
+        y = y.transpose(-1, -2)  # 转置为 (batch, anchors, nc+4)
+        
+        # 添加最大置信度字段，使格式变为 (batch, anchors, nc+5)
+        # 其中 5 = 4(box) + 1(max_confidence)
+        values, _ = torch.max(y[:, :, 4:], dim=2)  # 找到每个anchor的最大类别置信度
+        y = torch.cat((y[:, :, :4], values.unsqueeze(2), y[:, :, 4:]), dim=2)
+        
+        return y
+
+    def bias_init(self):
+        """Initialize Detect() biases, WARNING: requires stride availability."""
+        m = self  # self.model[-1]  # Detect() module
+        # cf = torch.bincount(torch.tensor(np.concatenate(dataset.labels, 0)[:, 0]).long(), minlength=nc) + 1
+        # ncf = math.log(0.6 / (m.nc - 0.999999)) if cf is None else torch.log(cf / cf.sum())  # nominal class frequency
+        for a, b, s in zip(m.cv2, m.cv3, m.stride):  # from
+            a[-1].bias.data[:] = 1.0  # box
+            b[-1].bias.data[: m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+        if self.end2end and hasattr(self, 'one2one_cv2') and hasattr(self, 'one2one_cv3'):
+            for a, b, s in zip(m.one2one_cv2, m.one2one_cv3, m.stride):  # from
+                a[-1].bias.data[:] = 1.0  # box
+                b[-1].bias.data[: m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+
+    def decode_bboxes(self, bboxes, anchors, xywh=True):
+        """Decode bounding boxes."""
+        return dist2bbox(
+            bboxes,
+            anchors,
+            xywh=xywh and not self.end2end and not self.xyxy,
+            dim=1,
+        )
+
+    @staticmethod
+    def postprocess(preds, max_det, nc=80):
+        """Post-processes predictions to filter top detections."""
+        batch_size, anchors, _ = preds.shape  # i.e. shape(16,8400,84)
+        boxes, scores = preds.split([4, nc], dim=-1)
+        index = scores.amax(dim=-1).topk(min(max_det, anchors))[1].unsqueeze(-1)
+        boxes = boxes.gather(dim=1, index=index.repeat(1, 1, 4))
+        scores = scores.gather(dim=1, index=index.repeat(1, 1, nc))
+        scores, index = scores.flatten(1).topk(min(max_det, anchors))
+        i = torch.arange(batch_size)[..., None]  # batch indices
+        return torch.cat([boxes[i, index // nc], scores[..., None], (index % nc)[..., None].float()], dim=-1)
+
+
+class EfficientDetect(nn.Module):
+    """YOLOV11 Efficient Detect head for detection models - optimized for fewer parameters."""
+    dynamic = False  # force grid reconstruction
+    export = False  # export mode
+    shape = None
+    anchors = torch.empty(0)  # init
+    strides = torch.empty(0)  # init
+    legacy = False
+
+    def __init__(self, nc=80, ch=()):
+        super().__init__()
+        self.nc = nc  # number of classes
+        self.nl = len(ch)  # number of detection layers
+        # 减少DFL通道数从16到8，同时保持基本的位置编码能力
+        self.reg_max = 8  # 减少DFL通道数以降低参数
+        # self.reg_max = 12
+        self.no = nc + self.reg_max * 4  # number of outputs per anchor
+        self.stride = torch.zeros(self.nl)  # strides computed during build
+        
+        # 优化通道数计算，减少特征通道以降低参数
+        c2 = max((16, ch[0] // 6, self.reg_max * 4))  # 更激进地减少通道数
+        c3 = max(ch[0] // 3, min(self.nc, 64))  # 减少分类头通道数
+
+        # 使用深度可分离卷积替代普通卷积以减少参数
+        self.cv2 = nn.ModuleList(
+            nn.Sequential(
+                # 使用深度可分离卷积替代两个3x3普通卷积
+                nn.Sequential(DWConv(x, x, 3), Conv(x, c2, 1)),
+                nn.Conv2d(c2, 4 * self.reg_max, 1)  # 减少一层卷积
+            ) for x in ch
+        )
+
+        # 简化分类头结构，减少卷积层数
+        self.cv3 = nn.ModuleList(
+            nn.Sequential(
+                nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),  # 深度可分离卷积
+                nn.Conv2d(c3, self.nc, 1)  # 减少一层卷积
+            ) for x in ch
+        )
+
+        
+        
+        # 保持DFL层，但使用简化版本
+        self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+        self.anchors = None
+
+    def forward(self, x):
+        """Concatenates and returns predicted bounding boxes and class probabilities."""
+        shape = x[0].shape  # BCHW
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        
+        if self.training:
+            return x
+        elif self.dynamic or self.shape != shape:
+            self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
+            self.shape = shape
+
+        # 保持与原实现相同的后处理逻辑
+        x_cat = torch.cat([xi.view(shape[0], self.no, -1) for xi in x], 2)
+        if self.export and hasattr(self, 'format') and self.format in ('saved_model', 'pb', 'tflite', 'edgetpu', 'tfjs'):
+            box = x_cat[:, :self.reg_max * 4]
+            cls = x_cat[:, self.reg_max * 4:]
+        else:
+            box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
+        
+        dbox = dist2bbox(self.dfl(box), self.anchors.unsqueeze(0), xywh=True, dim=1) * self.strides
+
+        if self.export and hasattr(self, 'format') and self.format in ('tflite', 'edgetpu'):
+            # 保持原有的量化优化
+            img_h = shape[2] * self.stride[0]
+            img_w = shape[3] * self.stride[0]
+            img_size = torch.tensor([img_w, img_h, img_w, img_h], device=dbox.device).reshape(1, 4, 1)
+            dbox /= img_size
+
+        y = torch.cat((dbox, cls.sigmoid()), 1)
+        y = y.transpose(-1, -2)  # shape(1,84,6300) to shape(1,6300,84)
+        
+        # 保持最大类别概率计算
+        values, _ = torch.max(y[:, :, 4:], dim=2)
+        y = torch.cat((y[:, :, :4], values.unsqueeze(2), y[:, :, 4:]), dim=2)
+        
+        return y if self.export else (y, x)
+
+    def bias_init(self):
+        """Initialize Detect() biases, WARNING: requires stride availability."""
+        m = self  # self.model[-1]  # Detect() module
+        # 使用与原实现相同的偏置初始化策略
+        for a, b, s in zip(m.cv2, m.cv3, m.stride):  # from
+            a[-1].bias.data[:] = 1.0  # box
+            b[-1].bias.data[:m.nc] = math.log(5 / m.nc / (640 / s) ** 2)  # cls (.01 objects, 80 classes, 640 img)
+
+
+class YOLOv13Detect(nn.Module):
+    """YOLOv8 Detect head for detection models."""
+    dynamic = False  # force grid reconstruction
+    export = False  # export mode
+    shape = None
+    anchors = torch.empty(0)  # init
+    strides = torch.empty(0)  # init
+    legacy = False
+
+    # def __init__(self, nc=80, ch=(), only_classification=False):  # detection layer
+    def __init__(self, nc=80, ch=()):
+        super().__init__()
+        self.nc = nc  # number of classes
+        self.nl = len(ch)  # number of detection layers
+        self.reg_max = 16  # DFL channels (ch[0] // 16 to scale 4/8/12/16/20 for n/s/m/l/x)
+        self.no = nc + self.reg_max * 4  # number of outputs per anchor
+        self.stride = torch.zeros(self.nl)  # strides computed during build
+        c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))  # channels
+        self.cv2 = nn.ModuleList(
+            nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch)
+        self.cv3 = (
+            nn.ModuleList(nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch)
+            if self.legacy
+            else nn.ModuleList(
+                nn.Sequential(
+                    nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),
+                    nn.Sequential(DWConv(c3, c3, 3), Conv(c3, c3, 1)),
+                    nn.Conv2d(c3, self.nc, 1),
+                )
+                for x in ch
+            )
+        )
+        self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+        self.anchors = None
+        # self.only_classification = only_classification
+
+    def forward(self, x):
+        """Concatenates and returns predicted bounding boxes and class probabilities."""
+        shape = x[0].shape  # BCHW
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:
+            return x
+        elif self.dynamic or self.shape != shape:
+            self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
+            self.shape = shape
+
+        x_cat = torch.cat([xi.view(shape[0], self.no, -1) for xi in x], 2)
+        box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
+        dbox = dist2bbox(self.dfl(box), self.anchors.unsqueeze(0), xywh=True, dim=1) * self.strides
+
+        y = torch.cat((dbox, cls.sigmoid()), 1)  # B×84×6300
+        return y if self.export else (y, x)
+
 
     def bias_init(self):
         """Initialize Detect() biases, WARNING: requires stride availability."""
@@ -797,7 +1409,9 @@ class Model(nn.Module):
         if scale and "scales" in modle_dict:
             scales = modle_dict["scales"]
             scale_list = scales[scale]
-            scale = {"depth": scale_list[0], "width": scale_list[1], "max_channels": scale_list[2]}
+            # 保存原始的scale字符串到字典中
+            scale_str = scale
+            scale = {"depth": scale_list[0], "width": scale_list[1], "max_channels": scale_list[2], "scale": scale_str}
         out_layer_backbone = ""
         model_backbone_dict = modle_dict["backbone"]
         if isinstance(model_backbone_dict, str):
@@ -930,7 +1544,7 @@ class Model(nn.Module):
         for index, modle_head_dict in enumerate(modle_head_dict_list):
             if not isinstance(self.head_out_layer[index], list):
                 m = self.model[self.head_out_layer[index]]  # Detect()
-                if isinstance(m, DetectAnchorFree):
+                if isinstance(m, (DetectAnchorFree, SegmentAnchorFree, OBBAnchorFree, V12Detect)):
                     s = 256  # 2x min stride
                     ret = self.forward(torch.zeros(1, ch, s, s))
                     m.stride = torch.tensor([s / x.shape[-2] for x in ret[index]])  # forward
@@ -938,7 +1552,14 @@ class Model(nn.Module):
                     # m.anchors /= m.stride.view(-1, 1, 1)
                     self.stride = m.stride
                     self.bias_init(out_layer=self.head_out_layer[index])  # only run once
-                    # print('Strides: %s' % m.stride.tolist())
+                if isinstance(m, EfficientDetect):
+                    s = 256  # 2x min stride
+                    ret = self.forward(torch.zeros(1, ch, s, s))
+                    m.stride = torch.tensor([s / x.shape[-2] for x in ret[index]])  # forward
+                    # check_anchor_order(m)
+                    # m.anchors /= m.stride.view(-1, 1, 1)
+                    self.stride = m.stride
+                    self.bias_init(out_layer=self.head_out_layer[index])  # only run once
                 if isinstance(m, Detect):
                     s = 256  # 2x min stride
                     ret = self.forward(torch.zeros(1, ch, s, s))
@@ -947,6 +1568,84 @@ class Model(nn.Module):
                     m.anchors /= m.stride.view(-1, 1, 1)
                     self.stride = m.stride
                     self._initialize_biases(out_layer=self.head_out_layer[index])  # only run once
+                    # print('Strides: %s' % m.stride.tolist())
+                if isinstance(m, (V10Detect, DetectV10)):
+                    s = 256  # 2x min stride
+                    # Set to eval mode temporarily for stride calculation
+                    was_training = m.training
+                    m.eval()
+                    
+                    # Get the input channels from the head's cv2/cv3 layers
+                    # The channels are stored in the module's cv2 layers
+                    if hasattr(m, 'cv2') and len(m.cv2) > 0:
+                        # Get input channels from the first cv2 layer
+                        first_cv2 = m.cv2[0]
+                        if isinstance(first_cv2, nn.Sequential) and len(first_cv2) > 0:
+                            first_conv = first_cv2[0]
+                            if hasattr(first_conv, 'conv') and hasattr(first_conv.conv, 'in_channels'):
+                                input_ch = first_conv.conv.in_channels
+                            elif hasattr(first_conv, 'in_channels'):
+                                input_ch = first_conv.in_channels
+                            else:
+                                input_ch = ch[0] if len(ch) > 0 else 256
+                        else:
+                            input_ch = ch[0] if len(ch) > 0 else 256
+                    else:
+                        input_ch = ch[0] if len(ch) > 0 else 256
+                    
+                    # Create dummy feature maps with correct channels
+                    # DetectV10 expects list of feature maps, typically 3 scales
+                    # Use the input channels from the module or estimate
+                    dummy_input = []
+                    # Try to get actual channel sizes from the module
+                    if hasattr(m, 'cv2') and len(m.cv2) == m.nl:
+                        for i in range(m.nl):
+                            first_conv = m.cv2[i][0] if isinstance(m.cv2[i], nn.Sequential) and len(m.cv2[i]) > 0 else None
+                            if first_conv and hasattr(first_conv, 'conv') and hasattr(first_conv.conv, 'in_channels'):
+                                ch_size = first_conv.conv.in_channels
+                            elif first_conv and hasattr(first_conv, 'in_channels'):
+                                ch_size = first_conv.in_channels
+                            else:
+                                ch_size = input_ch // (2 ** i) if i > 0 else input_ch
+                            dummy_input.append(torch.zeros(1, ch_size, s // (2 ** (i + 3)), s // (2 ** (i + 3))))
+                    else:
+                        # Fallback: estimate channel sizes
+                        for i in range(m.nl):
+                            ch_size = input_ch // (2 ** i) if i > 0 else input_ch
+                            dummy_input.append(torch.zeros(1, ch_size, s // (2 ** (i + 3)), s // (2 ** (i + 3))))
+                    
+                    # Call the head directly
+                    head_output = m(dummy_input)
+                    
+                    m.train(was_training)
+                    
+                    # DetectV10 returns dict in training, tuple in eval
+                    ret_list = []
+                    if isinstance(head_output, dict):
+                        # Training mode: {"one2many": x, "one2one": one2one}
+                        ret_list = head_output.get('one2many', [])
+                    elif isinstance(head_output, tuple):
+                        # Eval mode: (y, {"one2many": x, "one2one": one2one}) or (y, x)
+                        if len(head_output) == 2 and isinstance(head_output[1], dict):
+                            ret_list = head_output[1].get('one2many', [])
+                        elif len(head_output) == 2 and isinstance(head_output[1], list):
+                            ret_list = head_output[1]
+                    elif isinstance(head_output, list):
+                        ret_list = head_output
+                    
+                    # For DetectV10, ret_list is list of tensors with shape (bs, no, h, w)
+                    if isinstance(ret_list, list) and len(ret_list) > 0:
+                        # Check if elements are tensors
+                        if all(isinstance(x, torch.Tensor) for x in ret_list):
+                            m.stride = torch.tensor([s / x.shape[-2] for x in ret_list])  # forward
+                        else:
+                            # Fallback: use default stride calculation based on number of layers
+                            m.stride = torch.tensor([8.0, 16.0, 32.0][:m.nl])
+                    else:
+                        # Fallback: use default stride calculation based on number of layers
+                        m.stride = torch.tensor([8.0, 16.0, 32.0][:m.nl])
+                    self.stride = m.stride
+                    m.bias_init()  # Use DetectV10's own bias_init
                     # print('Strides: %s' % m.stride.tolist())
                 if isinstance(m, IDetect):
                     s = 256  # 2x min stride
@@ -1025,13 +1724,13 @@ class Model(nn.Module):
                 self.traced = False
 
             if self.traced:
-                if isinstance(m, Detect) or isinstance(m, DetectAnchorFree) or isinstance(m, IDetect) or isinstance(m,
+                if isinstance(m, Detect) or isinstance(m, DetectAnchorFree) or isinstance(m, SegmentAnchorFree) or isinstance(m, OBBAnchorFree) or isinstance(m, EfficientDetect) or isinstance(m, V12Detect) or isinstance(m, V10Detect) or isinstance(m, DetectV10) or isinstance(m, IDetect) or isinstance(m,
                                                                                                                     IAuxDetect) or isinstance(
                         m, IKeypoint):
                     break
 
             if profile:
-                c = isinstance(m, (Detect, DetectAnchorFree, IDetect, IAuxDetect, IBin))
+                c = isinstance(m, (Detect, DetectAnchorFree, SegmentAnchorFree, OBBAnchorFree, IDetect, IAuxDetect, IBin, EfficientDetect, V12Detect, V10Detect, DetectV10))
                 o = thop.profile(m, inputs=(x.copy() if c else x,), verbose=False)[0] / 1E9 * 2 if thop else 0  # FLOPS
                 # o=0
                 for _ in range(10):
@@ -1166,14 +1865,15 @@ class Model(nn.Module):
     def info(self, verbose=False, img_size=640):  # print model information
         self.model_parameters = model_info(self, verbose, img_size)
 
-
 def build_model(layers, d, inch, in_layer, nc, anchors, act, scales=None):  # model_dict, input_channels(3)
-
+    legacy = True
     no = -1
     in_count = 0
     ch = inch.copy()
     save, c2 = [], ch[-1]  # layers, savelist, ch out
     last_length = len(layers)
+    scale = scales.get('scale') if isinstance(scales, dict) and 'scale' in scales else None
+
     for i, (f, n, m, args) in enumerate(d):  # from, number, module, args
         m = eval(m) if isinstance(m, str) else m  # eval strings
         if scales:
@@ -1210,14 +1910,18 @@ def build_model(layers, d, inch, in_layer, nc, anchors, act, scales=None):  # mo
                  RepResX, RepResXCSPA, RepResXCSPB, RepResXCSPC,
                  Ghost, GhostCSPA, GhostCSPB, GhostCSPC,
                  SwinTransformerBlock, STCSPA, STCSPB, STCSPC,
-                 SwinTransformer2Block, ST2CSPA, ST2CSPB, ST2CSPC, C2f, C3, SPPCSP, VoVGSCSP, VoVGSCSPC, GSConv, CBAM,
+                 SwinTransformer2Block, ST2CSPA, ST2CSPB, ST2CSPC, C2f, C3, SPPCSP, VoVGSCSP, VoVGSCSPC, GSConv,CBAM,
                  nn.ConvTranspose2d,
                  Yolov7_E_ELAN_PConv, Yolov7_E_ELAN_DCNV, SPPCSPC_ATT,
-                 DoubleIncConv, Down]:
+                 DoubleIncConv, Down,
+                 RepNCSPELAN4,ADown,SPPELAN,ELAN1,AConv,
+                 SCDown,PSA,C2fCIB,
+                 C3k2,C3k,C2PSA,
+                 A2C2f,
+                 DSConv,DSC3k2]:
             c1, c2 = ch[f], args[0]
             if scales and c2 != nc:  # if c2 not equal to number of classes (i.e. for Classify() output)
                 c2 = make_divisible(min(c2, scales["max_channels"]) * scales["width"], 8)
-
             args = [c1, c2, *args[1:]]
             if isinstance(act, str):
                 act = eval(act)
@@ -1236,10 +1940,24 @@ def build_model(layers, d, inch, in_layer, nc, anchors, act, scales=None):  # mo
                      ResXCSPA, ResXCSPB, ResXCSPC,
                      RepResXCSPA, RepResXCSPB, RepResXCSPC,
                      GhostCSPA, GhostCSPB, GhostCSPC,
-                     STCSPA, STCSPB, STCSPC,
-                     ST2CSPA, ST2CSPB, ST2CSPC, C2f, C3, SPPCSP, VoVGSCSP, VoVGSCSPC]:
+                     STCSPA, STCSPB, STCSPC,C2fCIB,
+                     ST2CSPA, ST2CSPB, ST2CSPC, C2f, C3, SPPCSP, VoVGSCSP, VoVGSCSPC,
+                     C3k2,C3k,C2PSA,
+                     A2C2f,
+                     DSC3k2]:
                 args.insert(2, n)  # number of repeats
                 n = 1
+            if m in {C3k2, DSC3k2}:  # for P/U sizes
+                legacy = False
+                if scale in ("l","x"):
+                    args[3] = True
+            if m is A2C2f:
+                legacy = False
+                if scale in ("l","x"):  # for L/X sizes
+                    args.append(True)
+                    args.append(1.5)
+            if m is C2fCIB:
+                legacy = False
         elif m is nn.BatchNorm2d:
             args = [ch[f]]
         elif m is Concat or m is Concat_ATT:
@@ -1265,12 +1983,17 @@ def build_model(layers, d, inch, in_layer, nc, anchors, act, scales=None):  # mo
             args = [c1, c2]
         elif m is Foldcut:
             c2 = ch[f] // 2
-        elif m in [DetectAnchorFree, Detect, IDetect, IAuxDetect, IBin, IKeypoint, ISegment]:
+        elif m in [DetectAnchorFree, Detect, IDetect, IAuxDetect, IBin, IKeypoint, ISegment, EfficientDetect, V12Detect, V10Detect, DetectV10]:
             args.append([ch[x] for x in f])
             if isinstance(args[1], int):  # number of anchors
                 args[1] = [list(range(args[1] * 2))] * len(f)
             if m in {ISegment}:
                 args[3] = make_divisible(args[3], 8)
+            if m in {Detect, DetectAnchorFree, EfficientDetect, V12Detect, V10Detect, DetectV10}:
+                m.legacy = legacy
+            kwargs = {}
+            if len(args) > 0 and isinstance(args[-1], dict):
+                kwargs = args.pop()
         elif m is ReOrg:
             c2 = ch[f] * 4
         elif m is Contract:
@@ -1282,9 +2005,39 @@ def build_model(layers, d, inch, in_layer, nc, anchors, act, scales=None):  # mo
             c2 = args[0]
             args[0] = c1
             args.append(c2)
+        elif m is SimAM:
+            c1 = ch[f]
+            args = [c1]
+        elif m is HyperACE:
+            legacy = False
+            c1 = ch[f[1]]
+            c2 = args[0]
+            c2 = make_divisible(min(c2, scales["max_channels"]) * scales["width"], 8)
+            he = args[1]
+            if scale == "n":
+                he = int(args[1] * 0.5)
+            elif scale == "x":
+                he = int(args[1] * 1.5)
+            args = [c1, c2, n, he, *args[2:]]
+            n = 1
+            if scale in ("l","x"):  # for L/X sizes
+                args.append(False)
+        elif m is DownsampleConv:
+            c1 = ch[f]
+            c2 = c1 * 2
+            args = [c1]
+            if scale in ("l","x"):  # for L/X sizes
+                args.append(False)
+                c2 =c1
+        elif m is FullPAD_Tunnel:
+            c2 = ch[f[0]]
         else:
             c2 = ch[f]
-        m_ = nn.Sequential(*[m(*args) for _ in range(n)]) if n > 1 else m(*args)  # module
+
+        if 'kwargs' in locals() and kwargs:
+            m_ = nn.Sequential(*[m(*args, **kwargs) for _ in range(n)]) if n > 1 else m(*args, **kwargs)  # module with kwargs
+        else:
+            m_ = nn.Sequential(*[m(*args) for _ in range(n)]) if n > 1 else m(*args)  # regular module
         t = str(m)[8:-2].replace('__main__.', '')  # module type
         np = sum([x.numel() for x in m_.parameters()])  # number params
         m_.i, m_.f, m_.type, m_.np = i + last_length, f, t, np  # attach index, 'from' index, type, number params

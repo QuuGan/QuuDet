@@ -1,0 +1,6 @@
+# yolo-anchor-free-obb-head
+head:
+  [
+    [[in], 1, OBBAnchorFree, [nc, 1]]
+  ]
+loss_funtion: v8OBBLoss

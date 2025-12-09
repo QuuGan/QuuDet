@@ -264,6 +264,52 @@ def dist2bbox(distance, anchor_points, xywh=True, dim=-1):
     return torch.cat((x1y1, x2y2), dim)  # xyxy bbox
 
 
+def dist2rbox(distance, angle, anchor_points, dim=-1):
+    """
+    Transform distance(ltrb) and angle to rotated box(xywhr).
+    
+    Args:
+        distance (torch.Tensor): Distance predictions in ltrb format, shape (B, N, 4).
+        angle (torch.Tensor): Angle predictions, shape (B, N, 1).
+        anchor_points (torch.Tensor): Anchor points, shape (B, N, 2) or (N, 2).
+        dim (int): Dimension to split distance.
+    
+    Returns:
+        (torch.Tensor): Rotated boxes in xywhr format, shape (B, N, 5) where r is angle in radians.
+    """
+    import math
+    lt, rb = distance.chunk(2, dim)
+    x1y1 = anchor_points - lt
+    x2y2 = anchor_points + rb
+    c_xy = (x1y1 + x2y2) / 2  # center
+    wh = x2y2 - x1y1  # width and height
+    # Concatenate center, width, height, and angle
+    return torch.cat((c_xy, wh, angle), dim)  # xywhr bbox
+
+
+def dist2rbox(distance, angle, anchor_points, dim=-1):
+    """
+    Transform distance(ltrb) and angle to rotated box(xywhr).
+    
+    Args:
+        distance (torch.Tensor): Distance predictions in ltrb format, shape (B, N, 4).
+        angle (torch.Tensor): Angle predictions, shape (B, N, 1).
+        anchor_points (torch.Tensor): Anchor points, shape (B, N, 2) or (N, 2).
+        dim (int): Dimension to split distance.
+    
+    Returns:
+        (torch.Tensor): Rotated boxes in xywhr format, shape (B, N, 5) where r is angle in radians.
+    """
+    import math
+    lt, rb = distance.chunk(2, dim)
+    x1y1 = anchor_points - lt
+    x2y2 = anchor_points + rb
+    c_xy = (x1y1 + x2y2) / 2  # center
+    wh = x2y2 - x1y1  # width and height
+    # Concatenate center, width, height, and angle
+    return torch.cat((c_xy, wh, angle), dim)  # xywhr bbox
+
+
 def bbox2dist(anchor_points, bbox, reg_max):
     """Transform bbox(xyxy) to dist(ltrb)."""
     x1y1, x2y2 = bbox.chunk(2, -1)

@@ -1,4 +1,3 @@
-
 import datetime
 import logging
 import math
@@ -22,6 +21,7 @@ try:
 except ImportError:
     thop = None
 logger = logging.getLogger(__name__)
+from typing import Any
 
 
 @contextmanager
@@ -225,6 +225,7 @@ def model_info(model, verbose=False, img_size=640):
     logger.info(f"Model Summary: {len(list(model.modules()))} layers, {n_p} parameters, {n_g} gradients{fs}")
     return n_p
 
+
 def load_classifier(name='resnet101', n=2):
     # Loads a pretrained model reshaped to n-class output
     model = torchvision.models.__dict__[name](pretrained=True)
@@ -315,6 +316,7 @@ class BatchNormXd(torch.nn.modules.batchnorm._BatchNorm):
         #  we could return the one that was originally created)
         return
 
+
 def revert_sync_batchnorm(module):
     # this is very similar to the function that it is trying to revert:
     # https://github.com/pytorch/pytorch/blob/c8b3686a3e4ba63dc59e5dcfe5db3430df256833/torch/nn/modules/batchnorm.py#L679
@@ -322,9 +324,9 @@ def revert_sync_batchnorm(module):
     if isinstance(module, torch.nn.modules.batchnorm.SyncBatchNorm):
         new_cls = BatchNormXd
         module_output = BatchNormXd(module.num_features,
-                                               module.eps, module.momentum,
-                                               module.affine,
-                                               module.track_running_stats)
+                                    module.eps, module.momentum,
+                                    module.affine,
+                                    module.track_running_stats)
         if module.affine:
             with torch.no_grad():
                 module_output.weight = module.weight
@@ -342,10 +344,10 @@ def revert_sync_batchnorm(module):
 
 class TracedModel(nn.Module):
 
-    def __init__(self, model=None, device=None, img_size=(640,640)): 
+    def __init__(self, model=None, device=None, img_size=(640, 640)):
         super(TracedModel, self).__init__()
-        
-        print(" Convert model to Traced-model... ") 
+
+        print(" Convert model to Traced-model... ")
         self.stride = model.stride
         self.names = model.names
         self.model = model
@@ -356,28 +358,30 @@ class TracedModel(nn.Module):
 
         self.detect_layer = self.model.model[-1]
         self.model.traced = True
-        
+
         rand_example = torch.rand(1, 3, img_size[0], img_size[1])
-        
+
         traced_script_module = torch.jit.trace(self.model, rand_example, strict=False)
-        #traced_script_module = torch.jit.script(self.model)
+        # traced_script_module = torch.jit.script(self.model)
         traced_script_module.save("traced_model.pt")
         print(" traced_script_module saved! ")
         self.model = traced_script_module
         self.model.to(device)
         self.detect_layer.to(device)
-        print(" model is traced! \n") 
+        print(" model is traced! \n")
 
     def forward(self, x, augment=False, profile=False):
         out = self.model(x)
         out = self.detect_layer(out)
         return out
 
+
 def time_sync():
     # PyTorch-accurate time
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     return time.time()
+
 
 def reshape_classifier_output(model, n=1000):
     # Update a TorchVision classification model to class count 'n' if required
@@ -400,10 +404,12 @@ def reshape_classifier_output(model, n=1000):
             if m[i].out_channels != n:
                 m[i] = nn.Conv2d(m[i].in_channels, n, m[i].kernel_size, m[i].stride, bias=m[i].bias)
 
+
 def smart_DDP(model):
     # Model DDP creation with checks
     LOCAL_RANK = int(os.getenv('LOCAL_RANK', -1))
     return DDP(model, device_ids=[LOCAL_RANK], output_device=LOCAL_RANK)
+
 
 def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5):
     # YOLOv5 3-param group optimizer: 0) weights with decay, 1) weights no decay, 2) biases no decay
@@ -431,7 +437,7 @@ def smart_optimizer(model, name='Adam', lr=0.001, momentum=0.9, decay=1e-5):
     optimizer.add_param_group({'params': g[0], 'weight_decay': decay})  # add g0 with weight_decay
     optimizer.add_param_group({'params': g[1], 'weight_decay': 0.0})  # add g1 (BatchNorm2d weights)
     print(f"optimizer:{type(optimizer).__name__}(lr={lr}) with parameter groups "
-                f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias")
+          f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias")
     return optimizer
 
 
@@ -440,8 +446,32 @@ def smartCrossEntropyLoss(label_smoothing=0.0):
         print(f'WARNING: label smoothing {label_smoothing} requires torch>=1.10.0')
     return nn.CrossEntropyLoss()  # loss function
 
+
 def smart_inference_mode():
     # Applies torch.inference_mode() decorator if torch>=1.9.0 else torch.no_grad() decorator
     def decorate(fn):
         return (torch.no_grad)()(fn)
+
     return decorate
+
+
+def disable_dynamo(func: Any) -> Any:
+    """
+    Disable torch.compile/dynamo for a callable when available.
+
+    Args:
+        func (Any): Callable object to wrap. Could be a function, method, or class.
+
+    Returns:
+        func (Any): Same callable, wrapped by torch._dynamo.disable when available, otherwise unchanged.
+
+    Examples:
+        >>> @disable_dynamo
+        ... def fn(x):
+        ...     return x + 1
+        >>> # Works even if torch._dynamo is not available
+        >>> _ = fn(1)
+    """
+    if hasattr(torch, "_dynamo"):
+        return torch._dynamo.disable(func)
+    return func

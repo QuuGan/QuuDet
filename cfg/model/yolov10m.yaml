@@ -1,0 +1,11 @@
+# yolov10m
+model:
+  scales: # model compound scaling constants, i.e. 'model=yolov10mm.yaml' will call yolov10.yaml with scale 'm'
+    # [depth, width, max_channels]
+    m: [0.67, 0.75, 768]
+  backbone:
+    name: yolov10m-backbone
+  neck:
+    name: yolov10m-neck
+  head:
+    name: yolov10-detect-head

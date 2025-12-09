@@ -1,0 +1,11 @@
+# yolov10x (YOLOv10 Nano with V10Detect head)
+model:
+  scales: # model compound scaling constants, i.e. 'model=yolov10xx.yaml' will call yolov10.yaml with scale 'x'
+    # [depth, width, max_channels]
+    x: [1.00, 1.25, 512]
+  backbone:
+    name: yolov10x-backbone
+  neck:
+    name: yolov10x-neck
+  head:
+    name: yolov10-detect-head

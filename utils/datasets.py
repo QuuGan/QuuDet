@@ -89,7 +89,7 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                         batch_size=batch_size,
                         num_workers=nw,
                         sampler=sampler,
-                        pin_memory=True,
+                        pin_memory=False,
                         collate_fn=LoadImagesAndLabels.collate_fn4 if quad else LoadImagesAndLabels.collate_fn)
     return dataloader, dataset
 
@@ -459,25 +459,25 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
 
         # Cache images into memory for faster training (WARNING: large datasets may exceed system RAM)
         self.imgs = [None] * n
-        if cache_images:
-            if cache_images == 'disk':
-                self.im_cache_dir = Path(Path(self.img_files[0]).parent.as_posix() + '_npy')
-                self.img_npy = [self.im_cache_dir / Path(f).with_suffix('.npy').name for f in self.img_files]
-                self.im_cache_dir.mkdir(parents=True, exist_ok=True)
-            gb = 0  # Gigabytes of cached images
-            self.img_hw0, self.img_hw = [None] * n, [None] * n
-            results = ThreadPool(8).imap(lambda x: load_image(*x, fullresize), zip(repeat(self), range(n)))
-            pbar = tqdm(enumerate(results), total=n)
-            for i, x in pbar:
-                if cache_images == 'disk':
-                    if not self.img_npy[i].exists():
-                        np.save(self.img_npy[i].as_posix(), x[0])
-                    gb += self.img_npy[i].stat().st_size
-                else:
-                    self.imgs[i], self.img_hw0[i], self.img_hw[i] = x
-                    gb += self.imgs[i].nbytes
-                pbar.desc = f'{prefix}Caching images ({gb / 1E9:.1f}GB)'
-            pbar.close()
+        # if cache_images:
+        #     if cache_images == 'disk':
+        #         self.im_cache_dir = Path(Path(self.img_files[0]).parent.as_posix() + '_npy')
+        #         self.img_npy = [self.im_cache_dir / Path(f).with_suffix('.npy').name for f in self.img_files]
+        #         self.im_cache_dir.mkdir(parents=True, exist_ok=True)
+        #     gb = 0  # Gigabytes of cached images
+        #     self.img_hw0, self.img_hw = [None] * n, [None] * n
+        #     results = ThreadPool(8).imap(lambda x: load_image(*x, fullresize), zip(repeat(self), range(n)))
+        #     pbar = tqdm(enumerate(results), total=n)
+        #     for i, x in pbar:
+        #         if cache_images == 'disk':
+        #             if not self.img_npy[i].exists():
+        #                 np.save(self.img_npy[i].as_posix(), x[0])
+        #             gb += self.img_npy[i].stat().st_size
+        #         else:
+        #             self.imgs[i], self.img_hw0[i], self.img_hw[i] = x
+        #             gb += self.imgs[i].nbytes
+        #         pbar.desc = f'{prefix}Caching images ({gb / 1E9:.1f}GB)'
+        #     pbar.close()
     #
     # # 确定标签框的唯一性
     # def remove_duplicate_labels(labels):
